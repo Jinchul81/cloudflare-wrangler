@@ -1,0 +1,3 @@
+# LOCAL TEST ONLY - copy to .dev.vars and never commit .dev.vars
+MEDIA_SIGN_SECRET=local-test-secret
+MAX_REQUESTS=5
