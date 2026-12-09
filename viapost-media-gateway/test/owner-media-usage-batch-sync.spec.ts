@@ -74,10 +74,10 @@ function makeDeps(plan: Plan, opts?: { gate?: Promise<void>; onEntered?: () => v
     if (opts?.gate) await opts.gate;
     if (plan.type === "throw") throw new TypeError("stub transport failure");
     if (plan.type === "omitted") {
-      return new Response(JSON.stringify({ results: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      return new Response(JSON.stringify({ status: 200, results: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
     }
     if (plan.type === "malformed") {
-      return new Response(JSON.stringify({ results: "nope" }), { status: 200, headers: { "Content-Type": "application/json" } });
+      return new Response(JSON.stringify({ status: 200, results: "nope" }), { status: 200, headers: { "Content-Type": "application/json" } });
     }
     if (plan.type === "failed503") {
       return new Response(
@@ -87,6 +87,7 @@ function makeDeps(plan: Plan, opts?: { gate?: Promise<void>; onEntered?: () => v
     }
     return new Response(
       JSON.stringify({
+        status: 200,
         results: body.items.map((i) => ({ usageDate: i.usageDate, submittedRevision: i.revision, outcome: "APPLIED" })),
       }),
       { status: 200, headers: { "Content-Type": "application/json" } },

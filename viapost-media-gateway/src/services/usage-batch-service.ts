@@ -79,11 +79,12 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-/** Structural validation of a 200 `{results}` body; null = protocol error. */
+/** Structural validation of a 200 `{status:200, results}` body; null = protocol error. */
 function parseResults(body: unknown): UsageBatchResultItem[] | null {
   const root = asRecord(body);
-  if (!root || !Array.isArray(root.results)) return null;
+  if (!root || root.status !== 200 || !Array.isArray(root.results)) return null;
   const results: UsageBatchResultItem[] = [];
+  const seenPairs = new Set<string>();
   for (const entry of root.results) {
     const item = asRecord(entry);
     if (!item) return null;
@@ -91,6 +92,9 @@ function parseResults(body: unknown): UsageBatchResultItem[] | null {
     if (typeof usageDate !== "string" || usageDate.length === 0) return null;
     if (typeof submittedRevision !== "string" || !DECIMAL_RE.test(submittedRevision)) return null;
     if (outcome !== "APPLIED" && outcome !== "ALREADY_CURRENT") return null;
+    const pairKey = `${usageDate}\n${submittedRevision}`;
+    if (seenPairs.has(pairKey)) continue;
+    seenPairs.add(pairKey);
     results.push({ usageDate, submittedRevision, outcome });
   }
   return results;

@@ -218,6 +218,7 @@ function envelope(status: number, code: string, retryable: boolean, message = "s
 
 function happyResultsBody() {
   return {
+    status: 200,
     results: [
       { usageDate: "2026-12-08", submittedRevision: "7", outcome: "APPLIED" },
       { usageDate: "2026-12-09", submittedRevision: "3", outcome: "ALREADY_CURRENT" },
@@ -385,7 +386,7 @@ describe("Slice 329 TARGET: sender happy path + ack mapping (RED today: no sende
   it("[TARGET] fenced/omitted item: 200 results missing item 2 -> ack ONLY item 1 (no outcome asserts storage)", async () => {
     const { outcome, captured } = await invokeSender({
       type: "respond", status: 200,
-      body: { results: [{ usageDate: "2026-12-08", submittedRevision: "7", outcome: "APPLIED" }] },
+      body: { status: 200, results: [{ usageDate: "2026-12-08", submittedRevision: "7", outcome: "APPLIED" }] },
     });
     expect(captured).toHaveLength(1);
     expect(outcome.kind).toBe("results");
@@ -396,7 +397,7 @@ describe("Slice 329 TARGET: sender happy path + ack mapping (RED today: no sende
   it("[TARGET] invalid outcome value in 200 results -> protocol-error, no acks (only APPLIED/ALREADY_CURRENT may ack)", async () => {
     const { outcome, captured } = await invokeSender({
       type: "respond", status: 200,
-      body: { results: [{ usageDate: "2026-12-08", submittedRevision: "7", outcome: "FENCED" }] },
+      body: { status: 200, results: [{ usageDate: "2026-12-08", submittedRevision: "7", outcome: "FENCED" }] },
     });
     expect(captured).toHaveLength(1);
     expect(outcome.kind).toBe("protocol-error");
@@ -407,6 +408,7 @@ describe("Slice 329 TARGET: sender happy path + ack mapping (RED today: no sende
     const { outcome } = await invokeSender({
       type: "respond", status: 200,
       body: {
+        status: 200,
         results: [
           { usageDate: "2026-12-08", submittedRevision: "99", outcome: "APPLIED" },
           { usageDate: "2026-12-07", submittedRevision: "1", outcome: "APPLIED" },
@@ -416,6 +418,71 @@ describe("Slice 329 TARGET: sender happy path + ack mapping (RED today: no sende
     expect(outcome.kind).toBe("results");
     if (outcome.kind !== "results") return;
     expect(outcome.acks).toEqual([]);
+  });
+
+  it("[TARGET] 200 body missing root status -> protocol-error, no acks (contract requires numeric status 200)", async () => {
+    const { outcome, captured } = await invokeSender({
+      type: "respond", status: 200,
+      body: { results: [{ usageDate: "2026-12-08", submittedRevision: "7", outcome: "APPLIED" }] },
+    });
+    expect(captured).toHaveLength(1);
+    expect(outcome.kind).toBe("protocol-error");
+    expect(outcome.acks).toEqual([]);
+  });
+
+  it("[TARGET] 200 body with string root status \"200\" -> protocol-error, no acks (numeric 200 required exactly)", async () => {
+    const { outcome, captured } = await invokeSender({
+      type: "respond", status: 200,
+      body: { status: "200", results: [{ usageDate: "2026-12-08", submittedRevision: "7", outcome: "APPLIED" }] },
+    });
+    expect(captured).toHaveLength(1);
+    expect(outcome.kind).toBe("protocol-error");
+    expect(outcome.acks).toEqual([]);
+  });
+
+  it("[TARGET] 200 body with root status 201 -> protocol-error, no acks (only numeric 200 accepted)", async () => {
+    const { outcome, captured } = await invokeSender({
+      type: "respond", status: 200,
+      body: { status: 201, results: [{ usageDate: "2026-12-08", submittedRevision: "7", outcome: "APPLIED" }] },
+    });
+    expect(captured).toHaveLength(1);
+    expect(outcome.kind).toBe("protocol-error");
+    expect(outcome.acks).toEqual([]);
+  });
+
+  it("[TARGET] duplicate valid result entries for same pair -> single ACK (first entry wins)", async () => {
+    const { outcome, captured } = await invokeSender({
+      type: "respond", status: 200,
+      body: {
+        status: 200,
+        results: [
+          { usageDate: "2026-12-08", submittedRevision: "7", outcome: "APPLIED" },
+          { usageDate: "2026-12-08", submittedRevision: "7", outcome: "APPLIED" },
+        ],
+      },
+    });
+    expect(captured).toHaveLength(1);
+    expect(outcome.kind).toBe("results");
+    if (outcome.kind !== "results") return;
+    expect(outcome.acks).toEqual([{ date: "2026-12-08", revision: 7 }]);
+  });
+
+  it("[TARGET] conflicting duplicate entries for same pair -> first wins, single ACK, no new error kind", async () => {
+    const { outcome, captured } = await invokeSender({
+      type: "respond", status: 200,
+      body: {
+        status: 200,
+        results: [
+          { usageDate: "2026-12-08", submittedRevision: "7", outcome: "APPLIED" },
+          { usageDate: "2026-12-08", submittedRevision: "7", outcome: "ALREADY_CURRENT" },
+        ],
+      },
+    });
+    expect(captured).toHaveLength(1);
+    expect(outcome.kind).toBe("results");
+    if (outcome.kind !== "results") return;
+    expect(outcome.results).toEqual([{ usageDate: "2026-12-08", submittedRevision: "7", outcome: "APPLIED" }]);
+    expect(outcome.acks).toEqual([{ date: "2026-12-08", revision: 7 }]);
   });
 });
 
@@ -528,7 +595,7 @@ describe("Slice 329 TARGET: receiver error mapping (no-retry-on-accept-unknown p
   });
 
   it("[TARGET] malformed 200 results-not-array -> protocol-error, acks [], exactly 1 attempt", async () => {
-    const { outcome, captured } = await invokeSender({ type: "respond", status: 200, body: { results: "nope" } });
+    const { outcome, captured } = await invokeSender({ type: "respond", status: 200, body: { status: 200, results: "nope" } });
     expect(captured).toHaveLength(1);
     expect(outcome.kind).toBe("protocol-error");
     expect(outcome.acks).toEqual([]);
