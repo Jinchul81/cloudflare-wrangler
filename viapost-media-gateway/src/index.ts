@@ -1169,9 +1169,13 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
       // singleton RevocationStoreDO, bound to THIS request's captured
       // signing keyId (selectivity: revoking a different retained key
       // never interrupts this stream). Semantics: REVOKED ->
-      // GRANT_REVOKED, SUSPENDED -> GRANT_SUSPENDED, ACTIVE/EXPIRED ->
-      // continue to the KID check; a null grant, any other stored
-      // status, or a thrown RPC is a failed check. Slice 243 (Slice
+      // GRANT_REVOKED unless fence-caused (Slice 277: the group
+      // deletion fence for this grant's mediaFileId is consulted
+      // lazily; fenced REVOKED is a successful check that continues
+      // to the KID check, never a failed check), SUSPENDED ->
+      // GRANT_SUSPENDED, ACTIVE/EXPIRED -> continue to the KID check;
+      // a null grant, any other stored status, or a thrown RPC is a
+      // failed check. Slice 243 (Slice
       // 227 T4, Decision #6 CONFIRMED): failed checks ride a
       // time-based bounded grace — continue (null) while
       // now - lastGoodAt <= graceMs, abort as
@@ -1202,9 +1206,32 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
           const status = await (
             group as unknown as { getGrantStatus(f: string): Promise<GrantStatus | null> }
           ).getGrantStatus(fingerprint);
-          if (status === "REVOKED") { successfulCheck(); return "GRANT_REVOKED"; }
-          if (status === "SUSPENDED") { successfulCheck(); return "GRANT_SUSPENDED"; }
-          if (status !== "ACTIVE" && status !== "EXPIRED") return failedCheck();
+          if (status === "REVOKED") {
+            // Slice 277 (Slice 274 leak): installDeletionFence writes
+            // REVOKED for every grant of the fenced media, but Begin
+            // must never interrupt an already-started stream (the
+            // Slice 244 claimFetch precedent). A fence-caused REVOKED
+            // therefore counts as a successful check and continues to
+            // the KID check below (key compromise supersedes
+            // deletion); an unfenced REVOKED is an explicit revoke
+            // and interrupts as before. The fence read is lazy (only
+            // on REVOKED) and uses the grant's own mediaFileId from
+            // the stored grant record in scope — never caller
+            // asserted. A fence-read throw lands in the catch ->
+            // failedCheck grace path. Tradeoff (architect ruling):
+            // while fenced, a later explicit revoke of this grant is
+            // indistinguishable from the fence-caused REVOKED and does
+            // not interrupt in-flight streams.
+            const fence = await (
+              group as unknown as { deletionFenceStatus(m: string): Promise<{ fenced: boolean }> }
+            ).deletionFenceStatus(grant.mediaFileId);
+            if (!fence.fenced) { successfulCheck(); return "GRANT_REVOKED"; }
+            successfulCheck();
+          } else if (status === "SUSPENDED") {
+            successfulCheck(); return "GRANT_SUSPENDED";
+          } else if (status !== "ACTIVE" && status !== "EXPIRED") {
+            return failedCheck();
+          }
           const kidRevoked = await (
             env.REVOCATION_STORE.getByName("global") as unknown as { isKeyRevoked(keyId: number): Promise<boolean> }
           ).isKeyRevoked(signingKeyId);
