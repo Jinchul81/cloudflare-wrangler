@@ -1,0 +1,28 @@
+{
+  "name": "viapost-media-gateway",
+  "version": "0.0.0",
+  "private": true,
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev",
+    "start": "wrangler dev",
+    "cf-typegen": "wrangler types",
+    "typecheck": "tsc --noEmit",
+    "pretest": "node scripts/check-reader-sync.mjs",
+    "test": "vitest run",
+    "sync-reader-entry": "node scripts/sync-reader-entry.mjs",
+    "check-reader-entry": "node scripts/check-reader-sync.mjs",
+    "check-invariants": "node scripts/check-invariants.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.10.3",
+    "@types/node": "^26.6.11",
+    "typescript": "^5.5.2",
+    "vitest": "^4.1.12",
+    "workerd": "^1.20261201.1",
+    "wrangler": "^4.171.0"
+  },
+  "allowScripts": {
+    "workerd@1.20261201.1": true
+  }
+}

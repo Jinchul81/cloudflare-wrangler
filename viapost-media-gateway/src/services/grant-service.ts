@@ -1,0 +1,172 @@
+// Grant issuance orchestration (Phase 1+2): version-independent idempotency.
+// Order: claim → reserve → group-create → commit → complete. Every step is
+// durable before the next, so a crash/lost response reconciles on retry
+// (criteria 1–5). No filename→key reconstruction; r2ObjectKey is opaque.
+import { activeDeliveryVersion, maxGrantsPerGroup, SHARD_COUNT_BY_VERSION, publicHostname, type GatewayEnv } from "../config";
+import { grantLookupFingerprint, calculateShard, requestFingerprint, canonicalJson, hashEffectivePolicy } from "../crypto/fingerprint";
+import { signToken } from "../crypto/grant-token";
+import { signingKeyring, lookupActive } from "../crypto/keyring";
+import { idempotencyStub } from "../durable-objects/idempotency-index";
+import type { ShardAllocatorDO, ReserveResult } from "../durable-objects/shard-allocator";
+import type { GrantGroupDO } from "../durable-objects/grant-group";
+import type { GrantBody, GrantRecord, AllocationResult } from "../types";
+
+/**
+ * Slice 259 (Slice 234 Task 6 / W3): facade tombstone read for a media.
+ * A read throw propagates (fail-closed: issuance aborts before any claim;
+ * the outer handler maps it to 500 — AllocationResult has no 503 channel,
+ * and the claim-PENDING reconciliation below makes the retry safe).
+ */
+async function mediaDeletionFenced(env: GatewayEnv, mediaId: string): Promise<boolean> {
+  const stub = env.MEDIA_DELETION.getByName(`media:${mediaId}:deletion`) as unknown as {
+    fenceStatus(): Promise<{ fenced: boolean }>;
+  };
+  return (await stub.fenceStatus()).fenced;
+}
+
+export async function issueGrant(env: GatewayEnv, body: GrantBody): Promise<AllocationResult> {
+  // Slice 259 (Task 6 / W3): the facade fence check runs FIRST — before
+  // the idempotency claim — so a stale-hint Ensure (brand-new uuid) never
+  // claims, allocates, or creates, and a completed-replay Ensure on a
+  // fenced media is re-validated here (409 instead of the URL replay).
+  if (await mediaDeletionFenced(env, body.mediaFileId)) {
+    return { status: "CONFLICT", deliveryVersion: 0, shardId: 0, groupId: 0, error: "MEDIA_DELETION_FENCED" };
+  }
+  const uuid = body.uuid ?? body.idempotencyKey;
+  // WRITE: exactly one active key for new fingerprints (rotation read/write contract).
+  const fingerprint = await grantLookupFingerprint(lookupActive(env).secret, uuid);
+  const policyCanonical = body.effectivePolicy ? canonicalJson(body.effectivePolicy) : null;
+  const fp = await requestFingerprint({
+    r2ObjectKey: body.r2ObjectKey,
+    deliveryFileName: body.deliveryFileName,
+    fileSizeBytes: body.fileSizeBytes,
+    contentType: body.contentType,
+    etag: body.etag,
+    accessMode: body.accessMode,
+    methods: body.methods,
+    tenantId: body.tenantId,
+    providerId: body.providerId ?? null,
+    providerByteBudget: body.providerByteBudget ?? null,
+    authenticatedUserId: body.authenticatedUserId ?? null,
+    mediaFileId: body.mediaFileId,
+    deliveryId: body.deliveryId,
+    generation: body.generation,
+    policySnapshotCanonical: body.policySnapshot ? canonicalJson(body.policySnapshot) : policyCanonical,
+    platformPolicyRevision: body.platformPolicyRevision ?? null,
+    tenantPolicyVersion: body.tenantPolicyVersion ?? body.policyVersion ?? null,
+    effectivePolicyHash: body.effectivePolicyHash ?? (body.effectivePolicy ? await hashEffectivePolicy(body.effectivePolicy) : null),
+  });
+
+  const expiresAtMs = Date.parse(body.expiresAt);
+  const index = idempotencyStub(env.IDEMPOTENCY_INDEX, fingerprint, 32);
+  const claim = await index.claim(fingerprint, fp, uuid, expiresAtMs);
+
+  if (claim.status === "CONFLICT") {
+    return { status: "CONFLICT", deliveryVersion: 0, shardId: 0, groupId: 0, error: "IDEMPOTENCY_KEY_MISMATCH" };
+  }
+  if (claim.status === "FAILED") {
+    return { status: "CONFLICT", deliveryVersion: 0, shardId: 0, groupId: 0, error: "GRANT_PREVIOUSLY_FAILED" };
+  }
+  if (claim.status === "COMPLETED" && claim.row) {
+    return completedResult(claim.row);
+  }
+  if (claim.status === "PENDING" && claim.row) {
+    // A previous attempt crashed mid-flight (or is still running). Reconcile below
+    // using the stored routing if present; otherwise fall through to allocate.
+    if (claim.row.deliveryVersion !== null && claim.row.url) return completedResult(claim.row);
+  }
+
+  const version = activeDeliveryVersion(env);
+  const shardCount = SHARD_COUNT_BY_VERSION[version];
+  const shardId = await calculateShard(uuid, shardCount);
+  const now = Date.now();
+
+  const grant: GrantRecord = {
+    requestFingerprint: fp,
+    grantFingerprint: fingerprint,
+    uuid,
+    expiresAt: body.expiresAt,
+    tenantId: body.tenantId,
+    providerId: body.providerId ?? undefined,
+    providerByteBudget: body.providerByteBudget ?? undefined,
+    // Persisted on the record so the public handler resolves the per-user
+    // UserAccessDO ID from a grant-bound authenticated user (see types.ts).
+    authenticatedUserId: body.authenticatedUserId ?? undefined,
+    mediaFileId: body.mediaFileId,
+    r2ObjectKey: body.r2ObjectKey,
+    deliveryFileName: body.deliveryFileName,
+    fileSizeBytes: body.fileSizeBytes,
+    contentType: body.contentType,
+    etag: body.etag,
+    accessMode: body.accessMode,
+    methods: body.methods,
+    deliveryId: body.deliveryId,
+    generation: body.generation,
+    policySnapshotCanonical: body.policySnapshot ? canonicalJson(body.policySnapshot) : policyCanonical,
+    status: "ACTIVE",
+    blockReason: null,
+    updatedAt: now,
+  };
+
+  const allocator = env.SHARD_ALLOCATOR.getByName(`v${version}:s${shardId}`) as unknown as DurableObjectStub<ShardAllocatorDO>;
+  const reserve = await (allocator as unknown as {
+    reserveGrant(f: string, r: string, g: GrantRecord, m: number): Promise<ReserveResult>;
+  }).reserveGrant(fingerprint, fp, grant, maxGrantsPerGroup(env));
+
+  if (reserve.status === "CONFLICT") {
+    return { status: "CONFLICT", deliveryVersion: version, shardId, groupId: 0, error: "IDEMPOTENCY_KEY_MISMATCH" };
+  }
+  const groupId = reserve.groupId!;
+  const group = env.GRANT_GROUP.getByName(`v${version}:s${shardId}:g${groupId}`) as unknown as DurableObjectStub<GrantGroupDO>;
+  await (group as unknown as { initGroup(g: number, v: number, s: number, m: number): Promise<void> }).initGroup(
+    groupId,
+    version,
+    shardId,
+    maxGrantsPerGroup(env),
+  );
+  // Slice 259 (Task 6 / W3): registration-before-creation — the allocator
+  // has assigned the group (:119) and createGrant has not run yet, so a
+  // grant can neither slip in unregistered-and-unfenced nor register after
+  // fencing (registerGrant's tx rejects FENCED when the fence row exists).
+  // A registerGrant throw propagates (issuance 500 via the outer catch;
+  // the claim-PENDING reconciliation above makes the retry safe).
+  const registered = await (env.MEDIA_DELETION.getByName(`media:${body.mediaFileId}:deletion`) as unknown as {
+    registerGrant(i: { grantFingerprint: string; grantUuid: string; deliveryVersion: number; shardId: number; groupId: number }): Promise<{ status: string }>;
+  }).registerGrant({ grantFingerprint: fingerprint, grantUuid: uuid, deliveryVersion: version, shardId, groupId });
+  if (registered.status === "FENCED") {
+    return { status: "CONFLICT", deliveryVersion: version, shardId, groupId, error: "MEDIA_DELETION_FENCED" };
+  }
+  const created = await (group as unknown as { createGrant(g: GrantRecord): Promise<{ status: string }> }).createGrant(grant);
+  if (created.status === "FENCED") {
+    return { status: "CONFLICT", deliveryVersion: version, shardId, groupId, error: "MEDIA_DELETION_FENCED" };
+  }
+  if (created.status === "CONFLICT") {
+    return { status: "CONFLICT", deliveryVersion: version, shardId, groupId, error: "IDEMPOTENCY_KEY_MISMATCH" };
+  }
+
+  const committed = await (allocator as unknown as {
+    commitGrant(f: string, r: string): Promise<{ status: string; groupId: number | null }>;
+  }).commitGrant(fingerprint, fp);
+  if (committed.status === "CONFLICT") {
+    return { status: "CONFLICT", deliveryVersion: version, shardId, groupId, error: "IDEMPOTENCY_KEY_MISMATCH" };
+  }
+
+  const audience = publicHostname(env);
+  const keys = signingKeyring(env);
+  if (keys.length === 0) throw new Error("GRANT_URL_SIGNING_KEYRING is not configured");
+  const activeKey = keys[0];
+  const url = `https://${audience}/${await signToken(activeKey.secret, activeKey.id, { deliveryVersion: version, shardId, groupId, uuid }, audience, body.deliveryFileName)}/${encodeURIComponent(body.deliveryFileName)}`;
+
+  await index.complete(fingerprint, { deliveryVersion: version, shardId, groupId, url });
+  return { status: "COMPLETED", deliveryVersion: version, shardId, groupId, url };
+}
+
+function completedResult(row: { deliveryVersion: number | null; shardId: number | null; groupId: number | null; url: string | null }): AllocationResult {
+  return {
+    status: "COMPLETED",
+    deliveryVersion: row.deliveryVersion ?? 0,
+    shardId: row.shardId ?? 0,
+    groupId: row.groupId ?? 0,
+    url: row.url ?? undefined,
+  };
+}

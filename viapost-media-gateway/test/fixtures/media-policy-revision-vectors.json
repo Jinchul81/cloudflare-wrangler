@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "cases": [
+    { "name": "no applied revision - first policy always applies", "current": null, "incoming": [1, 1], "currentHash": null, "incomingHash": "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "expected": "APPLY" },
+    { "name": "higher tenant version at same platform revision", "current": [1, 1], "incoming": [1, 2], "currentHash": "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "incomingHash": "sha256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "expected": "APPLY" },
+    { "name": "higher platform revision at same tenant version", "current": [1, 2], "incoming": [2, 2], "currentHash": "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "incomingHash": "sha256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "expected": "APPLY" },
+    { "name": "equal tuple + equal hash - duplicate retry ok", "current": [2, 2], "incoming": [2, 2], "currentHash": "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "incomingHash": "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "expected": "DUPLICATE_OK" },
+    { "name": "equal tuple + different hash - conflict, must not auto-accept", "current": [2, 2], "incoming": [2, 2], "currentHash": "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "incomingHash": "sha256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "expected": "CONFLICT" },
+    { "name": "lower tuple + higher tenant version - stale, superseded", "current": [2, 2], "incoming": [1, 3], "currentHash": "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "incomingHash": "sha256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "expected": "STALE" },
+    { "name": "lower tenant version at same platform revision - stale", "current": [1, 3], "incoming": [1, 2], "currentHash": "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "incomingHash": "sha256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "expected": "STALE" }
+  ]
+}

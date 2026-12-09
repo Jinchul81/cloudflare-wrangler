@@ -1,0 +1,61 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+
+  "name": "viapost-media",
+
+  "main": "./viapost-media-worker.js",
+
+  "compatibility_date": "2026-12-04",
+
+  // Production에서는 media.viapost.net만 연결
+  "workers_dev": false,
+
+  "routes": [
+    {
+      "pattern": "media.viapost.net",
+      "custom_domain": true
+    }
+  ],
+
+  "secrets": {
+    "required": [
+      "MEDIA_SIGN_SECRET"
+    ]
+  },
+
+  "r2_buckets": [
+    {
+      "binding": "BUCKET",
+      "bucket_name": "viapost-media"
+    }
+  ],
+
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "REQUEST_COUNTERS",
+        "class_name": "MediaRequestCounter"
+      }
+    ]
+  },
+
+  // 반드시 최상위에 위치
+  "exports": {
+    "MediaRequestCounter": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  },
+
+  "vars": {
+    "MAX_REQUESTS": "1000"
+  },
+
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "invocation_logs": false
+    }
+  }
+}
