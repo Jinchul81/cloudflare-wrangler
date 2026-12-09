@@ -165,3 +165,8 @@ dist
 .env*
 !.env.example
 .wrangler/
+
+# Generated files (Cloudflare vitest plugin regenerates these)
+
+.vitest/
+worker-configuration.d.ts
