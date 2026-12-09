@@ -14,7 +14,8 @@ type DOStub = {
     accessType: "PROVIDER_FETCH"; mediaId: string;
     maxDashboardStreamsPerUser: number; maxDashboardStreamsPerMedia: number;
   }): Promise<{ status: string; usageRevision?: number }>;
-  capturePendingSubmissions(): Promise<{ date: string; revision: number }[]>;
+  settle(streamId: string, enqueuedBytes: number): Promise<{ status: string }>;
+  capturePendingSubmissions(): Promise<{ date: string; revision: number; deliveredBytes: number; reservedBytes: number; uncertainBytes: number }[]>;
   ackSubmissions(acks: { date: string; revision: number }[]): Promise<{ acked: number; watermark: number }>;
   syncWatermark(): Promise<number>;
 };
@@ -41,7 +42,7 @@ describe("OwnerMediaDO usage sync capture (slice 8a, P0-18-R03)", () => {
     const first = await o.admit(admitArgs("sync-s1", 10));
     expect(first.usageRevision).toBe(1);
     const captured = await o.capturePendingSubmissions();
-    expect(captured).toEqual([{ date: "2026-12-08", revision: 1 }]);
+    expect(captured).toEqual([{ date: "2026-12-08", revision: 1, deliveredBytes: 0, reservedBytes: 10, uncertainBytes: 0 }]);
     // A mutation commits after capture (N+1) before the ack lands.
     const second = await o.admit(admitArgs("sync-s2", 10));
     expect(second.usageRevision).toBe(2);
@@ -51,7 +52,7 @@ describe("OwnerMediaDO usage sync capture (slice 8a, P0-18-R03)", () => {
     // Watermark is 1, not 2: the N+1 mutation is still pending.
     expect(await o.syncWatermark()).toBe(1);
     // N+1 remains pending for a later submission.
-    expect(await o.capturePendingSubmissions()).toEqual([{ date: "2026-12-08", revision: 2 }]);
+    expect(await o.capturePendingSubmissions()).toEqual([{ date: "2026-12-08", revision: 2, deliveredBytes: 0, reservedBytes: 20, uncertainBytes: 0 }]);
   });
 
   it("T03: unknown ack (nothing captured) advances nothing", async () => {
@@ -60,6 +61,43 @@ describe("OwnerMediaDO usage sync capture (slice 8a, P0-18-R03)", () => {
     const res = await o.ackSubmissions([{ date: "2026-12-08", revision: 99 }]);
     expect(res.acked).toBe(0);
     expect(await o.syncWatermark()).toBe(0);
-    expect(await o.capturePendingSubmissions()).toEqual([{ date: "2026-12-08", revision: 1 }]);
+    expect(await o.capturePendingSubmissions()).toEqual([{ date: "2026-12-08", revision: 1, deliveredBytes: 0, reservedBytes: 10, uncertainBytes: 0 }]);
+  });
+
+  it("T10/T11 capture: counters are a same-revision snapshot that survives later row mutation", async () => {
+    const o = owner("sync-capture-counters");
+    await o.admit(admitArgs("cap-s1", 100));
+    const captured = await o.capturePendingSubmissions();
+    expect(captured).toEqual([
+      { date: "2026-12-08", revision: 1, deliveredBytes: 0, reservedBytes: 100, uncertainBytes: 0 },
+    ]);
+    // Later mutations (new reservation + settlement moving reserved->delivered)
+    // must not retroactively change the captured snapshot object.
+    await o.admit(admitArgs("cap-s2", 10));
+    await o.settle("cap-s1", 30);
+    expect(captured).toEqual([
+      { date: "2026-12-08", revision: 1, deliveredBytes: 0, reservedBytes: 100, uncertainBytes: 0 },
+    ]);
+    // Acking the captured revision still works; the unseen rev-3 is not acked.
+    const res = await o.ackSubmissions([{ date: "2026-12-08", revision: 1 }]);
+    expect(res.acked).toBe(1);
+    expect(await o.syncWatermark()).toBe(1);
+    // Next capture reflects the current row at its own revision.
+    expect(await o.capturePendingSubmissions()).toEqual([
+      { date: "2026-12-08", revision: 3, deliveredBytes: 30, reservedBytes: 10, uncertainBytes: 0 },
+    ]);
+  });
+
+  it("T10/T11 capture: ack for an unseen revision (after mutation) advances nothing", async () => {
+    const o = owner("sync-unseen-ack");
+    await o.admit(admitArgs("unseen-s1", 10));
+    await o.capturePendingSubmissions(); // captures revision 1 only
+    await o.admit(admitArgs("unseen-s2", 10)); // revision 2, never captured
+    const res = await o.ackSubmissions([{ date: "2026-12-08", revision: 2 }]);
+    expect(res.acked).toBe(0);
+    expect(await o.syncWatermark()).toBe(0);
+    // Revision 1 remains ackable.
+    expect((await o.ackSubmissions([{ date: "2026-12-08", revision: 1 }])).acked).toBe(1);
+    expect(await o.syncWatermark()).toBe(1);
   });
 });

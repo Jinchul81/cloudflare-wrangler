@@ -1,0 +1,201 @@
+{
+  "metadata": {
+    "purpose": "U-03 approved 8-line canonical known-answer vectors (2026-12-09 signing spec).",
+    "secretWarning": "TEST-ONLY-NOT-A-SECRET: synthetic fixture secret, never provision any env.",
+    "testSecret": "TEST-ONLY-NOT-A-SECRET-u03-kat-hmac-0001",
+    "secretLabel": "TEST-ONLY-NOT-A-SECRET",
+    "domain": "viapost-media-gateway-request-v1",
+    "timestampNote": "Fixed timestamp string for reproducibility.",
+    "generatedFrom": "Deterministic synthetic generator 2026-12-09 (/tmp/opencode/gen-u03.mjs). Canonical: domain,audience,keyId,timestamp,method,pathname,idempotencyKey,sha256hex(body); 8 LF lines, no trailing LF.",
+    "byteIdenticalCopies": [
+      "apps/backend/test/fixtures/u03-canonical-vectors.json",
+      "viapost-media-gateway/test/fixtures/u03-canonical-vectors.json"
+    ],
+    "vectorCount": 9
+  },
+  "vectors": [
+    {
+      "id": "be-to-gw-local-post",
+      "classification": "POSITIVE",
+      "environment": "local",
+      "direction": "be-to-gw",
+      "audience": "viapost-media:local:be-to-gw:v1",
+      "inputs": {
+        "domain": "viapost-media-gateway-request-v1",
+        "keyId": "u03-test-key-01",
+        "timestamp": "1700000000",
+        "method": "POST",
+        "normalizedPath": "/_internal/v1/deletions/m-u03test/del-u03test/finalize",
+        "idempotencyKey": "m-u03test:del-u03test:finalize",
+        "rawBody": "{\"deleteAttestation\":{\"deletedAt\":\"2026-12-09T00:00:00.000Z\"}}"
+      },
+      "canonicalString": "viapost-media-gateway-request-v1\nviapost-media:local:be-to-gw:v1\nu03-test-key-01\n1700000000\nPOST\n/_internal/v1/deletions/m-u03test/del-u03test/finalize\nm-u03test:del-u03test:finalize\n9fb76e51d2d31ed4c9317e9a0de6f7c1864680258a97a28c836399a0284e6150",
+      "bodyHashHex": "9fb76e51d2d31ed4c9317e9a0de6f7c1864680258a97a28c836399a0284e6150",
+      "signatureHex": "fc79c5c7ba86d72a0c45f0996cd5c5bf7deb554c6206afdb4e077895b9564500",
+      "notes": "base positive; same key bytes as gw-to-be/production comparisons below"
+    },
+    {
+      "id": "gw-to-be-local-post",
+      "classification": "POSITIVE",
+      "environment": "local",
+      "direction": "gw-to-be",
+      "audience": "viapost-media:local:gw-to-be:v1",
+      "inputs": {
+        "domain": "viapost-media-gateway-request-v1",
+        "keyId": "u03-test-key-01",
+        "timestamp": "1700000000",
+        "method": "POST",
+        "normalizedPath": "/_internal/v1/deletions/m-u03test/del-u03test/finalize",
+        "idempotencyKey": "m-u03test:del-u03test:finalize",
+        "rawBody": "{\"deleteAttestation\":{\"deletedAt\":\"2026-12-09T00:00:00.000Z\"}}"
+      },
+      "canonicalString": "viapost-media-gateway-request-v1\nviapost-media:local:gw-to-be:v1\nu03-test-key-01\n1700000000\nPOST\n/_internal/v1/deletions/m-u03test/del-u03test/finalize\nm-u03test:del-u03test:finalize\n9fb76e51d2d31ed4c9317e9a0de6f7c1864680258a97a28c836399a0284e6150",
+      "bodyHashHex": "9fb76e51d2d31ed4c9317e9a0de6f7c1864680258a97a28c836399a0284e6150",
+      "signatureHex": "fadc57628ae669699de57c27314e78c653945ecfe0782b3f94559e7c5e838e7a",
+      "notes": "direction comparison: identical inputs+secret, different audience => different signature"
+    },
+    {
+      "id": "be-to-gw-production-post",
+      "classification": "POSITIVE",
+      "environment": "production",
+      "direction": "be-to-gw",
+      "audience": "viapost-media:production:be-to-gw:v1",
+      "inputs": {
+        "domain": "viapost-media-gateway-request-v1",
+        "keyId": "u03-test-key-01",
+        "timestamp": "1700000000",
+        "method": "POST",
+        "normalizedPath": "/_internal/v1/deletions/m-u03test/del-u03test/finalize",
+        "idempotencyKey": "m-u03test:del-u03test:finalize",
+        "rawBody": "{\"deleteAttestation\":{\"deletedAt\":\"2026-12-09T00:00:00.000Z\"}}"
+      },
+      "canonicalString": "viapost-media-gateway-request-v1\nviapost-media:production:be-to-gw:v1\nu03-test-key-01\n1700000000\nPOST\n/_internal/v1/deletions/m-u03test/del-u03test/finalize\nm-u03test:del-u03test:finalize\n9fb76e51d2d31ed4c9317e9a0de6f7c1864680258a97a28c836399a0284e6150",
+      "bodyHashHex": "9fb76e51d2d31ed4c9317e9a0de6f7c1864680258a97a28c836399a0284e6150",
+      "signatureHex": "ecef2cc77fed350d82a964191b70954ba1817479c0a3a1bb08e0bf01eacc87ab",
+      "notes": "environment comparison: identical inputs+secret, different audience => different signature"
+    },
+    {
+      "id": "be-to-gw-local-empty-body-get",
+      "classification": "POSITIVE",
+      "environment": "local",
+      "direction": "be-to-gw",
+      "audience": "viapost-media:local:be-to-gw:v1",
+      "inputs": {
+        "domain": "viapost-media-gateway-request-v1",
+        "keyId": "u03-test-key-01",
+        "timestamp": "1700000000",
+        "method": "GET",
+        "normalizedPath": "/_internal/v1/deletions/m-u03test/del-u03test/drain-status",
+        "idempotencyKey": "m-u03test:del-u03test:drain",
+        "rawBody": ""
+      },
+      "canonicalString": "viapost-media-gateway-request-v1\nviapost-media:local:be-to-gw:v1\nu03-test-key-01\n1700000000\nGET\n/_internal/v1/deletions/m-u03test/del-u03test/drain-status\nm-u03test:del-u03test:drain\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bodyHashHex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signatureHex": "627f60807be68ef7cc625136f0f8cbd8ce911d874b3309c903e8b05b6763db43",
+      "notes": ""
+    },
+    {
+      "id": "be-to-gw-local-encoded-path",
+      "classification": "POSITIVE",
+      "environment": "local",
+      "direction": "be-to-gw",
+      "audience": "viapost-media:local:be-to-gw:v1",
+      "inputs": {
+        "domain": "viapost-media-gateway-request-v1",
+        "keyId": "u03-test-key-01",
+        "timestamp": "1700000000",
+        "method": "POST",
+        "normalizedPath": "/_internal/v1/deletions/m%2Ftest%20x%3F/del%23y/finalize",
+        "idempotencyKey": "m/test x?:del#y:finalize",
+        "rawBody": "{\"deleteAttestation\":{\"deletedAt\":\"2026-12-09T00:00:00.000Z\"}}"
+      },
+      "canonicalString": "viapost-media-gateway-request-v1\nviapost-media:local:be-to-gw:v1\nu03-test-key-01\n1700000000\nPOST\n/_internal/v1/deletions/m%2Ftest%20x%3F/del%23y/finalize\nm/test x?:del#y:finalize\n9fb76e51d2d31ed4c9317e9a0de6f7c1864680258a97a28c836399a0284e6150",
+      "bodyHashHex": "9fb76e51d2d31ed4c9317e9a0de6f7c1864680258a97a28c836399a0284e6150",
+      "signatureHex": "350f5b2e839cf070f8e0303f2b1f2fdff918e16f02598f0a79ab9953e716879b",
+      "notes": "serialized percent-encoded pathname signed verbatim, never decoded/re-encoded"
+    },
+    {
+      "id": "be-to-gw-local-non-ascii-body",
+      "classification": "POSITIVE",
+      "environment": "local",
+      "direction": "be-to-gw",
+      "audience": "viapost-media:local:be-to-gw:v1",
+      "inputs": {
+        "domain": "viapost-media-gateway-request-v1",
+        "keyId": "u03-test-key-01",
+        "timestamp": "1700000000",
+        "method": "POST",
+        "normalizedPath": "/_internal/v1/grants",
+        "idempotencyKey": "idem-u03-nonascii",
+        "rawBody": "{\"note\":\"café — 한국어\"}"
+      },
+      "canonicalString": "viapost-media-gateway-request-v1\nviapost-media:local:be-to-gw:v1\nu03-test-key-01\n1700000000\nPOST\n/_internal/v1/grants\nidem-u03-nonascii\n6884de3d9a88c513bff451a464c1fd25e65108e46885a88cee4ed750d835093c",
+      "bodyHashHex": "6884de3d9a88c513bff451a464c1fd25e65108e46885a88cee4ed750d835093c",
+      "signatureHex": "0b5417a58b4f58febee1a2a43e6e367ca0b305857eb682fe704ca480f1fe0f42",
+      "notes": ""
+    },
+    {
+      "id": "legacy-7line-rejected",
+      "classification": "REJECTED-LEGACY",
+      "environment": "local",
+      "direction": "be-to-gw",
+      "audience": "viapost-media:local:be-to-gw:v1",
+      "legacyLayout": "7line",
+      "inputs": {
+        "domain": "viapost-media-gateway-request-v1",
+        "keyId": "u03-test-key-01",
+        "timestamp": "1700000000",
+        "method": "POST",
+        "normalizedPath": "/_internal/v1/deletions/m-u03test/del-u03test/finalize",
+        "idempotencyKey": "m-u03test:del-u03test:finalize",
+        "rawBody": "{\"deleteAttestation\":{\"deletedAt\":\"2026-12-09T00:00:00.000Z\"}}"
+      },
+      "canonicalString": "viapost-media-gateway-request-v1\nu03-test-key-01\n1700000000\nPOST\n/_internal/v1/deletions/m-u03test/del-u03test/finalize\nm-u03test:del-u03test:finalize\n9fb76e51d2d31ed4c9317e9a0de6f7c1864680258a97a28c836399a0284e6150",
+      "bodyHashHex": "9fb76e51d2d31ed4c9317e9a0de6f7c1864680258a97a28c836399a0284e6150",
+      "signatureHex": "8e10359a572545bb7d1fc03ded603f3f49771d8fab98be14ee3bf9fec5257510",
+      "notes": "pre-U03 layout without audience line; signer must not produce, verifier must reject"
+    },
+    {
+      "id": "legacy-6line-no-idem-rejected",
+      "classification": "REJECTED-LEGACY",
+      "environment": "local",
+      "direction": "be-to-gw",
+      "audience": "viapost-media:local:be-to-gw:v1",
+      "legacyLayout": "6line-no-idem",
+      "inputs": {
+        "domain": "viapost-media-gateway-request-v1",
+        "keyId": "u03-test-key-01",
+        "timestamp": "1700000000",
+        "method": "POST",
+        "normalizedPath": "/_internal/v1/deletions/m-u03test/del-u03test/finalize",
+        "idempotencyKey": "m-u03test:del-u03test:finalize",
+        "rawBody": "{\"deleteAttestation\":{\"deletedAt\":\"2026-12-09T00:00:00.000Z\"}}"
+      },
+      "canonicalString": "viapost-media-gateway-request-v1\nu03-test-key-01\n1700000000\nPOST\n/_internal/v1/deletions/m-u03test/del-u03test/finalize\n9fb76e51d2d31ed4c9317e9a0de6f7c1864680258a97a28c836399a0284e6150",
+      "bodyHashHex": "9fb76e51d2d31ed4c9317e9a0de6f7c1864680258a97a28c836399a0284e6150",
+      "signatureHex": "3a4c0f508cb5bcc74341cfb0724588715a26edba24267380e48ec81d2f7b9a72",
+      "notes": "domain,keyId,ts,method,path,hash (idem dropped); must reject"
+    },
+    {
+      "id": "legacy-6line-no-hash-rejected",
+      "classification": "REJECTED-LEGACY",
+      "environment": "local",
+      "direction": "be-to-gw",
+      "audience": "viapost-media:local:be-to-gw:v1",
+      "legacyLayout": "6line-no-hash",
+      "inputs": {
+        "domain": "viapost-media-gateway-request-v1",
+        "keyId": "u03-test-key-01",
+        "timestamp": "1700000000",
+        "method": "POST",
+        "normalizedPath": "/_internal/v1/deletions/m-u03test/del-u03test/finalize",
+        "idempotencyKey": "m-u03test:del-u03test:finalize",
+        "rawBody": "{\"deleteAttestation\":{\"deletedAt\":\"2026-12-09T00:00:00.000Z\"}}"
+      },
+      "canonicalString": "viapost-media-gateway-request-v1\nu03-test-key-01\n1700000000\nPOST\n/_internal/v1/deletions/m-u03test/del-u03test/finalize\nm-u03test:del-u03test:finalize",
+      "bodyHashHex": "9fb76e51d2d31ed4c9317e9a0de6f7c1864680258a97a28c836399a0284e6150",
+      "signatureHex": "51ee1ecae7fe3d8120a393f50c238187016928b2401f32877cc4880111d249d9",
+      "notes": "dead-helper slice(0,6): domain,keyId,ts,method,path,idem (hash dropped); must reject"
+    }
+  ]
+}

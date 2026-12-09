@@ -10,7 +10,7 @@ import { ConfigError, admissionInputsFromEnv, debugGrantRenewalLogFromEnv, type 
 import { logEvent, logError } from "./observability/logger";
 import { emitGrantRenewalDebugLog } from "./observability/grant-debug-log";
 import { SPAN_NAMES, startStreamForwardSpan } from "./observability/spans";
-import { verifyBackendSignature } from "./crypto/backend-hmac";
+import { deriveAudience, verifyBackendSignature } from "./crypto/backend-hmac";
 import { verifyToken } from "./crypto/grant-token";
 import { backendKeyring, isBackendKeyRevoked, signingKeyring, lookupKeys } from "./crypto/keyring";
 import { grantLookupFingerprint } from "./crypto/fingerprint";
@@ -18,7 +18,7 @@ import { issueGrant } from "./services/grant-service";
 import { syncPolicy } from "./services/policy-service";
 import { proxyToReader, readMode, browserCacheHeaders, FORWARDED_HEADERS } from "./services/reader-service";
 import { applyCors, internalMethodNotAllowed, isRecord, json, jsonError, jsonInternalError, methodNotAllowed, noStoreHeaders, preflight } from "./http";
-import { MAX_BODY_BYTES, validateDeletionBody, validateGrantBody } from "./validate";
+import { MAX_BODY_BYTES, validateDeletionBody, validateDrainStatusPath, validateFinalizeDeletionBody, validateGrantBody } from "./validate";
 import { beginDeletionFlow, drainStatusFlow, finalizeDeletionFlow } from "./services/deletion-service";
 import {
   consumeDashboardSession,
@@ -114,6 +114,16 @@ export { MediaDeletionDO } from "./durable-objects/media-deletion";
 
 const PUBLIC_ROUTE = /^\/([A-Za-z0-9_-]+)\/(.+)$/;
 
+// T8: finalize identity rides signed URL segments. Captured RAW (still
+// percent-encoded) — decode happens only after authentication inside
+// handleDeletionPost, so encoded bytes are exactly the signed bytes.
+const FINALIZE_ROUTE = /^\/_internal\/v1\/deletions\/([^/]+)\/([^/]+)\/finalize$/;
+
+// U-03 T9: drain-status identity rides signed URL segments on an
+// empty-body GET. Captured RAW (still percent-encoded) like FINALIZE_ROUTE;
+// decode happens only after authentication.
+const DRAIN_ROUTE = /^\/_internal\/v1\/deletions\/([^/]+)\/([^/]+)\/drain-status$/;
+
 export default {
   async fetch(request: Request, env: GatewayEnv, ctx: ExecutionContext): Promise<Response> {
     const requestId = crypto.randomUUID();
@@ -121,7 +131,14 @@ export default {
       span.setAttribute("media.request_id", requestId);
       span.setAttribute("media.method", request.method);
       const url = new URL(request.url);
-      span.setAttribute("media.path", url.pathname);
+      span.setAttribute(
+        "media.path",
+        FINALIZE_ROUTE.test(url.pathname)
+          ? "/_internal/v1/deletions/{mediaId}/{deletionId}/finalize"
+          : DRAIN_ROUTE.test(url.pathname)
+            ? "/_internal/v1/deletions/{mediaId}/{deletionId}/drain-status"
+            : url.pathname,
+      );
       try {
         const res = await handleFetch(request, env, ctx, requestId);
         span.setAttribute("media.status", res.status);
@@ -213,13 +230,15 @@ async function handleFetch(request: Request, env: GatewayEnv, ctx: ExecutionCont
         if (request.method !== "POST") return internalMethodNotAllowed(["POST"], requestId);
         return await handleDeletionPost(request, env, "begin", requestId);
       }
-      if (url.pathname === "/_internal/v1/deletions/drain-status") {
-        if (request.method !== "POST") return internalMethodNotAllowed(["POST"], requestId);
-        return await handleDeletionPost(request, env, "drain", requestId);
+      const drainMatch = url.pathname.match(DRAIN_ROUTE);
+      if (drainMatch) {
+        if (request.method !== "GET") return internalMethodNotAllowed(["GET"], requestId);
+        return await handleDeletionPost(request, env, "drain", requestId, undefined, { mediaSegment: drainMatch[1], deletionSegment: drainMatch[2] });
       }
-      if (url.pathname === "/_internal/v1/deletions/finalize") {
+      const finalizeMatch = url.pathname.match(FINALIZE_ROUTE);
+      if (finalizeMatch) {
         if (request.method !== "POST") return internalMethodNotAllowed(["POST"], requestId);
-        return await handleDeletionPost(request, env, "finalize", requestId);
+        return await handleDeletionPost(request, env, "finalize", requestId, { mediaSegment: finalizeMatch[1], deletionSegment: finalizeMatch[2] });
       }
       const policyMatch = url.pathname.match(/^\/_internal\/v1\/tenants\/([^/]+)\/media-policy$/);
       if (policyMatch) {
@@ -337,7 +356,14 @@ async function handleGrantPost(request: Request, env: GatewayEnv, requestId: str
  * with allowlisted fields only (event/status/outcome/errorCode/durationMs
  * per logger.ts) — no ids, bodies, or raw input.
  */
-async function handleDeletionPost(request: Request, env: GatewayEnv, op: DeletionOp, requestId: string): Promise<Response> {
+async function handleDeletionPost(
+  request: Request,
+  env: GatewayEnv,
+  op: DeletionOp,
+  requestId: string,
+  finalizeSegments?: { mediaSegment: string; deletionSegment: string },
+  drainSegments?: { mediaSegment: string; deletionSegment: string },
+): Promise<Response> {
   const startedAt = Date.now();
   const respond = (status: number, outcome: string, response: Response): Response => {
     const level: "info" | "warn" | "error" = status < 400 ? "info" : status < 500 ? "warn" : "error";
@@ -361,11 +387,28 @@ async function handleDeletionPost(request: Request, env: GatewayEnv, op: Deletio
     }
     return response;
   };
-  const auth = await authenticate(request, env, requestId);
+  // U-03 T9: the drain GET is the only GET admitted to authenticate();
+  // it carries no body (a nonempty body is rejected after auth, below).
+  const isDrainGet = op === "drain" && drainSegments !== undefined;
+  const auth = await authenticate(request, env, requestId, isDrainGet);
   if (!auth.ok) return respond(auth.response.status, "DELETION_AUTH_FAILED", auth.response);
-  const body = await readJson(request, auth.rawBody, requestId);
-  if (!body.ok) return respond(body.response.status, "INVALID_JSON", body.response);
-  const validated = validateDeletionBody(body.value, op);
+  if (isDrainGet && auth.rawBody !== "") {
+    return respond(400, "INVALID_DELETION", jsonInternalError(400, "INVALID_DELETION", requestId));
+  }
+  // T8 finalize / T9 drain: authentication above ran over the serialized
+  // (encoded) pathname; only now are the captured segments decoded and
+  // validated against the existing deletion validators (see validate.ts).
+  let validated: ReturnType<typeof validateDeletionBody>;
+  if (isDrainGet) {
+    validated = validateDrainStatusPath(drainSegments.mediaSegment, drainSegments.deletionSegment);
+  } else {
+    const body = await readJson(request, auth.rawBody, requestId);
+    if (!body.ok) return respond(body.response.status, "INVALID_JSON", body.response);
+    validated =
+      op === "finalize" && finalizeSegments
+        ? validateFinalizeDeletionBody(body.value, finalizeSegments.mediaSegment, finalizeSegments.deletionSegment)
+        : validateDeletionBody(body.value, op);
+  }
   if (!validated.ok) return respond(400, validated.code, jsonInternalError(400, validated.code, requestId));
   const { mediaId, deletionId } = validated.deletion;
   if (auth.idempotencyKey !== `${mediaId}:${deletionId}:${op}`) {
@@ -1303,15 +1346,27 @@ async function authenticate(
   request: Request,
   env: GatewayEnv,
   requestId: string,
+  routeScopedGet = false,
 ): Promise<
   | { ok: true; idempotencyKey: string; rawBody: string }
   | { ok: false; response: Response }
 > {
-  if (!["POST", "PUT"].includes(request.method)) return { ok: false, response: internalMethodNotAllowed(["POST", "PUT"], requestId) };
-  const contentType = request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
-  if (contentType !== "application/json") return { ok: false, response: jsonInternalError(415, "UNSUPPORTED_CONTENT_TYPE", requestId) };
-  const rawBody = await request.text();
-  if (new TextEncoder().encode(rawBody).byteLength > MAX_BODY_BYTES) return { ok: false, response: jsonInternalError(413, "REQUEST_BODY_TOO_LARGE", requestId) };
+  // U-03 T9: GET authentication is admitted ONLY for the exact
+  // drain-status route (routeScopedGet, set by its dispatcher branch);
+  // every other route keeps the POST/PUT-only gate and the
+  // application/json Content-Type requirement. The GET omits
+  // Content-Type and signs sha256("") over the empty body.
+  const isRouteScopedGet = routeScopedGet && request.method === "GET";
+  if (!isRouteScopedGet && !["POST", "PUT"].includes(request.method)) return { ok: false, response: internalMethodNotAllowed(["POST", "PUT"], requestId) };
+  if (!isRouteScopedGet) {
+    const contentType = request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
+    if (contentType !== "application/json") return { ok: false, response: jsonInternalError(415, "UNSUPPORTED_CONTENT_TYPE", requestId) };
+  }
+  // Consume the ORIGINAL bytes: the signature hashes exactly these bytes.
+  // Decoding to text happens only after authentication (below), never via a
+  // text roundtrip before verification.
+  const rawBodyBytes = new Uint8Array(await request.arrayBuffer());
+  if (rawBodyBytes.byteLength > MAX_BODY_BYTES) return { ok: false, response: jsonInternalError(413, "REQUEST_BODY_TOO_LARGE", requestId) };
 
   const keyId = request.headers.get("X-Viapost-Key-Id");
   const timestamp = request.headers.get("X-Viapost-Timestamp");
@@ -1346,17 +1401,28 @@ async function authenticate(
   if (Math.abs(nowSeconds - Number(timestamp)) > authClockSkewSeconds(env)) {
     return { ok: false, response: jsonInternalError(401, "REQUEST_TIMESTAMP_EXPIRED", requestId) };
   }
+  // Audience derived locally from the deployment environment (never a
+  // header); missing/unknown environment fails closed as INVALID_SIGNATURE.
+  let audience: string;
+  try {
+    audience = deriveAudience(env.VIAPOST_MEDIA_ENVIRONMENT, "be-to-gw");
+  } catch {
+    return { ok: false, response: jsonInternalError(401, "INVALID_SIGNATURE", requestId) };
+  }
   const ok = await verifyBackendSignature({
     secret,
+    audience,
     keyId,
     timestamp,
     method: request.method,
     normalizedPath: new URL(request.url).pathname,
     idempotencyKey,
-    rawBody,
+    rawBodyBytes,
     signature,
   });
   if (!ok) return { ok: false, response: jsonInternalError(401, "INVALID_SIGNATURE", requestId) };
+  // Decode for JSON only after authentication succeeds.
+  const rawBody = new TextDecoder("utf-8").decode(rawBodyBytes);
   return { ok: true, idempotencyKey, rawBody };
 }
 

@@ -6,6 +6,11 @@
 // against the in-memory store below (persistent P0-05 tables have not
 // landed — see the mirrors note at the field declarations).
 import { DurableObject } from "cloudflare:workers";
+import {
+  sendUsageSnapshotBatch,
+  type UsageSnapshotBatchDeps,
+  type UsageSnapshotBatchOutcome,
+} from "../services/usage-batch-service";
 
 export type GrantStatus = "ACTIVE" | "EXPIRED" | "REVOKED" | "SUSPENDED";
 
@@ -100,6 +105,29 @@ export interface AdmitArgs {
 // could even arm.
 export const STREAM_LEASE_TTL_MS = 900_000;
 export const MAX_STREAM_DURATION_MS = 600_000;
+
+/** Arguments for the DO-level usage-batch seam (T10/T11 Task 4): the
+ *  owner id plus the injected transport dependencies for the one-attempt
+ *  sender. No route, scheduler, or production configuration is added —
+ *  callers (future alarm wiring, tests) supply `deps` explicitly. */
+export interface UsageBatchSyncArgs {
+  userId: string;
+  deps: UsageSnapshotBatchDeps;
+}
+
+export type UsageBatchSyncResult =
+  | { kind: "completed"; outcome: UsageSnapshotBatchOutcome; acked: number; watermark: number }
+  | { kind: "no-pending"; acked: 0; watermark: number }
+  | { kind: "already-in-flight"; acked: 0; watermark: number }
+  | { kind: "stale"; outcome: UsageSnapshotBatchOutcome; acked: 0; watermark: number };
+
+interface CapturedSubmission {
+  date: string;
+  revision: number;
+  deliveredBytes: number;
+  reservedBytes: number;
+  uncertainBytes: number;
+}
 
 export class OwnerMediaDO extends DurableObject<never> {
   constructor(ctx: DurableObjectState<never>, env: never) {
@@ -303,15 +331,118 @@ export class OwnerMediaDO extends DurableObject<never> {
    * acknowledgements may only advance watermarks for revisions that were
    * captured (and therefore bounded) here — never to a later mutation, and
    * the watermark never moves backward.
+   *
+   * T10/T11 usage batch: the returned counters are copied from the same
+   * lastDay row inside this same transactionSync as the (date, revision)
+   * boundary, so a captured entry is a consistent same-revision snapshot.
+   * The pending boundary itself remains revision-only (unchanged
+   * acknowledgement rules); counters are primitives copied by value, so
+   * later row mutation cannot change an already-captured entry.
    */
-  async capturePendingSubmissions(): Promise<{ date: string; revision: number }[]> {
+  async capturePendingSubmissions(): Promise<CapturedSubmission[]> {
     return this.ctx.storage.transactionSync(() => {
-      if (!this.lastDay) return [] as { date: string; revision: number }[];
-      const synced = this.syncedRevisionFor(this.lastDay.date);
-      if (this.lastDay.revision <= synced) return [] as { date: string; revision: number }[];
-      this.pendingCapture.set(this.lastDay.date, this.lastDay.revision);
-      return [{ date: this.lastDay.date, revision: this.lastDay.revision }];
+      const captured = this.captureLocked();
+      return captured ? [captured] : [];
     });
+  }
+
+  /**
+   * T10/T11 Task 4 seam: one capture -> decimal-string DTO -> injected
+   * one-attempt sender -> selective acknowledgement. Exactly one attempt
+   * runs per call; there is no retry loop, scheduler, or trigger here.
+   *
+   * Overlap invariant: at most one attempt is in flight at a time
+   * (`usageSyncInFlight` token, claimed in the same transaction as the
+   * capture). A concurrent call returns `already-in-flight` without
+   * capturing or sending. When the transport resolves, the outcome is
+   * applied only if this attempt still owns the flight token AND the
+   * pending boundary still equals this attempt's captured
+   * (date, revision); otherwise the outcome is `stale` — it advances no
+   * watermark and deletes no pending boundary, so a stale result can
+   * never advance (or erase) a different capture. Acks additionally
+   * re-check exact (date, revision) equality against the captured entry
+   * before advancing `syncedRevisions`. Omitted/fenced, malformed,
+   * rejected, and failed outcomes carry no acks and leave the watermark
+   * unchanged (the pending boundary is cleared only when it is still
+   * this attempt's own, so the revision remains re-capturable).
+   */
+  async syncUsageBatchOnce(args: UsageBatchSyncArgs): Promise<UsageBatchSyncResult> {
+    type Start =
+      | { kind: "already-in-flight"; watermark: number }
+      | { kind: "no-pending"; watermark: number }
+      | { kind: "start"; captured: CapturedSubmission; flight: { date: string; revision: number } };
+    const start = this.ctx.storage.transactionSync((): Start => {
+      const watermark = () => (this.lastDay ? this.syncedRevisionFor(this.lastDay.date) : 0);
+      if (this.usageSyncInFlight) return { kind: "already-in-flight", watermark: watermark() };
+      const captured = this.captureLocked();
+      if (!captured) return { kind: "no-pending", watermark: watermark() };
+      const flight = { date: captured.date, revision: captured.revision };
+      this.usageSyncInFlight = flight;
+      return { kind: "start", captured, flight };
+    });
+    if (start.kind === "already-in-flight") return { kind: "already-in-flight", acked: 0, watermark: start.watermark };
+    if (start.kind === "no-pending") return { kind: "no-pending", acked: 0, watermark: start.watermark };
+
+    const { captured, flight } = start;
+    let outcome: UsageSnapshotBatchOutcome;
+    try {
+      outcome = await sendUsageSnapshotBatch(
+        {
+          userId: args.userId,
+          items: [{
+            usageDate: captured.date,
+            deliveredBytes: String(captured.deliveredBytes),
+            reservedBytes: String(captured.reservedBytes),
+            uncertainBytes: String(captured.uncertainBytes),
+            revision: String(captured.revision),
+          }],
+        },
+        args.deps,
+      );
+    } catch {
+      // The sender contract never throws for receiver/transport/config
+      // failures; this guard only ensures the flight token is released
+      // as a failed outcome if that contract is ever broken.
+      outcome = { kind: "failed", status: null, code: null, retryable: true, acks: [] };
+    }
+
+    return this.ctx.storage.transactionSync((): UsageBatchSyncResult => {
+      const isMine = this.usageSyncInFlight === flight;
+      if (isMine) this.usageSyncInFlight = null;
+      const watermark = this.syncedRevisionFor(captured.date);
+      if (!isMine || this.pendingCapture.get(captured.date) !== captured.revision) {
+        return { kind: "stale", outcome, acked: 0, watermark };
+      }
+      let acked = 0;
+      if (outcome.kind === "results") {
+        for (const ack of outcome.acks) {
+          if (ack.date !== captured.date || ack.revision !== captured.revision) continue;
+          const cur = this.syncedRevisionFor(ack.date);
+          if (ack.revision > cur) {
+            this.syncedRevisions.set(ack.date, ack.revision);
+            acked += 1;
+          }
+        }
+      }
+      this.pendingCapture.delete(captured.date);
+      return { kind: "completed", outcome, acked, watermark: this.syncedRevisionFor(captured.date) };
+    });
+  }
+
+  /** Capture body shared by capturePendingSubmissions/syncUsageBatchOnce;
+   *  must run inside transactionSync (the caller owns the transaction). */
+  private captureLocked(): CapturedSubmission | null {
+    if (!this.lastDay) return null;
+    const synced = this.syncedRevisionFor(this.lastDay.date);
+    if (this.lastDay.revision <= synced) return null;
+    this.pendingCapture.set(this.lastDay.date, this.lastDay.revision);
+    return {
+      date: this.lastDay.date,
+      revision: this.lastDay.revision,
+      deliveredBytes: this.lastDay.deliveredBytes,
+      reservedBytes: this.lastDay.reservedBytes,
+      uncertainBytes: this.lastDay.uncertainBytes,
+    };
   }
 
   /**
@@ -395,6 +526,9 @@ export class OwnerMediaDO extends DurableObject<never> {
   private lastDay: { date: string; revision: number; reservedBytes: number; deliveredBytes: number; uncertainBytes: number } | null = null;
   private pendingCapture = new Map<string, number>();
   private syncedRevisions = new Map<string, number>();
+  // Task 4 seam: token of the single in-flight syncUsageBatchOnce attempt
+  // (null when idle). Identity-compared on completion; see that method.
+  private usageSyncInFlight: { date: string; revision: number } | null = null;
 
   // Single-row in-memory day binding (pending P0-05): only the most
   // recent date is kept in lastDay. A date change discards the

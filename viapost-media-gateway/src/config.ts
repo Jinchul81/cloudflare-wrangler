@@ -21,6 +21,8 @@ export const DEFAULT_MAX_GRANTS_PER_GROUP = 64;
 export const IDEMPOTENCY_INDEX_SHARDS = 32;
 
 export interface GatewayEnv extends Record<string, unknown> {
+  // Locally derived signing audience environment (local|staging|production); missing/unknown fails closed in authenticate().
+  VIAPOST_MEDIA_ENVIRONMENT?: string;
   // Backend auth (keyring in keyring.ts)
   BACKEND_HMAC_KEYRING?: string;
   BACKEND_KEY_ID?: string;

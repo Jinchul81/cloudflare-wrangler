@@ -143,6 +143,59 @@ export function validateDeletionBody(
   return { ok: true, deletion };
 }
 
+/**
+ * T8 finalize: identity rides signed URL segments. The raw captured
+ * segments are decoded HERE (callers authenticate first, so malformed
+ * percent-encoding never reaches decode pre-auth); a decode failure or a
+ * decoded id failing the existing deletion validators is
+ * INVALID_DELETION. Body ids, when present, must not contradict the path
+ * (matching duplicates are simply ignored — path identity wins); the
+ * attestation check and its INVALID_DELETE_ATTESTATION code are unchanged
+ * from validateDeletionBody("finalize") by delegating to it with the
+ * decoded ids substituted.
+ */
+export function validateFinalizeDeletionBody(
+  body: unknown,
+  mediaSegment: string,
+  deletionSegment: string,
+): { ok: true; deletion: DeletionBody } | { ok: false; code: string } {
+  let mediaId: string;
+  let deletionId: string;
+  try {
+    mediaId = decodeURIComponent(mediaSegment);
+    deletionId = decodeURIComponent(deletionSegment);
+  } catch {
+    return { ok: false, code: "INVALID_DELETION" };
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return { ok: false, code: "INVALID_DELETION" };
+  const b = body as Record<string, unknown>;
+  if ("mediaId" in b && b.mediaId !== mediaId) return { ok: false, code: "INVALID_DELETION" };
+  if ("deletionId" in b && b.deletionId !== deletionId) return { ok: false, code: "INVALID_DELETION" };
+  return validateDeletionBody({ ...b, mediaId, deletionId }, "finalize");
+}
+
+/**
+ * U-03 T9 drain-status: identity rides the signed URL segments (same
+ * decode-after-auth posture as T8 finalize). The GET carries no body, so
+ * there is no body identity to contradict the path; decoded ids are
+ * checked by the existing drain validators. A decode failure or an
+ * invalid decoded id is INVALID_DELETION.
+ */
+export function validateDrainStatusPath(
+  mediaSegment: string,
+  deletionSegment: string,
+): { ok: true; deletion: DeletionBody } | { ok: false; code: string } {
+  let mediaId: string;
+  let deletionId: string;
+  try {
+    mediaId = decodeURIComponent(mediaSegment);
+    deletionId = decodeURIComponent(deletionSegment);
+  } catch {
+    return { ok: false, code: "INVALID_DELETION" };
+  }
+  return validateDeletionBody({ mediaId, deletionId }, "drain");
+}
+
 export function isValidFileName(value: string): boolean {
   if (!value || value.length > 255 || value.includes("/") || value.includes("\\")) return false;
   if (/[\u0000-\u001f\u007f]/.test(value)) return false;

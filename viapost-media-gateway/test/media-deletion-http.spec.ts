@@ -7,6 +7,7 @@
 // Slice 251 cell or assertion is altered.
 import { describe, it, expect } from "vitest";
 import { env, SELF, runInDurableObject } from "cloudflare:test";
+import worker from "../src/index";
 import type { GrantRecord, GrantRoutingRef } from "../src/types";
 import type { GrantGroupDO } from "../src/durable-objects/grant-group";
 import { beginDeletionFlow } from "../src/services/deletion-service";
@@ -23,29 +24,36 @@ async function sign(path: string, method: string, idem: string, rawBody: string)
   const ts = String(Math.floor(Date.now() / 1000));
   const sha = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rawBody));
   const hex = Array.from(new Uint8Array(sha)).map((b) => b.toString(16).padStart(2, "0")).join("");
-  const canonical = ["viapost-media-gateway-request-v1", KEY_ID, ts, method, path, idem, hex].join("\n");
+  const canonical = ["viapost-media-gateway-request-v1", "viapost-media:local:be-to-gw:v1", KEY_ID, ts, method, path, idem, hex].join("\n");
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(BACKEND_SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(canonical));
   const sigHex = Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  const headers: Record<string, string> = {
+    "X-Viapost-Key-Id": KEY_ID,
+    "X-Viapost-Timestamp": ts,
+    "X-Viapost-Signature": sigHex,
+    "Idempotency-Key": idem,
+  };
+  // U-03 T9: the route-scoped drain GET omits Content-Type and body.
+  if (method !== "GET") headers["Content-Type"] = "application/json";
   return new Request(`https://media.viapost.net${path}`, {
     method,
-    headers: {
-      "Content-Type": "application/json",
-      "X-Viapost-Key-Id": KEY_ID,
-      "X-Viapost-Timestamp": ts,
-      "X-Viapost-Signature": sigHex,
-      "Idempotency-Key": idem,
-    },
-    body: rawBody,
+    headers,
+    body: method === "GET" ? undefined : rawBody,
   });
 }
 
 type DeletionOp = "begin" | "drain" | "finalize";
-const OP_PATH: Record<DeletionOp, string> = {
+// T8: the legacy body-only finalize path is retired (enveloped 404 pin
+// below); finalize identity rides signed URL segments, encoded per segment.
+const OP_PATH: Record<Exclude<DeletionOp, "finalize">, string> = {
   begin: "/_internal/v1/deletions/begin",
   drain: "/_internal/v1/deletions/drain-status",
-  finalize: "/_internal/v1/deletions/finalize",
 };
+
+function finalizePath(mediaId: string, deletionId: string): string {
+  return `/_internal/v1/deletions/${encodeURIComponent(mediaId)}/${encodeURIComponent(deletionId)}/finalize`;
+}
 
 function idemKey(op: DeletionOp, mediaId: string, deletionId: string): string {
   return `${mediaId}:${deletionId}:${op}`;
@@ -56,9 +64,22 @@ async function callDeletion(
   body: Record<string, unknown>,
   opts: { idem?: string; rawBody?: string } = {},
 ): Promise<{ status: number; body: Record<string, unknown> }> {
-  const rawBody = opts.rawBody ?? JSON.stringify(body);
-  const idem = opts.idem ?? idemKey(op, String(body.mediaId), String(body.deletionId));
-  const res = await SELF.fetch(await sign(OP_PATH[op], "POST", idem, rawBody));
+  const mediaId = String(body.mediaId);
+  const deletionId = String(body.deletionId);
+  // Finalize: ids move to the signed path; the wire body carries only the
+  // attestation (callers keep passing ids in `body` for path/idem derivation).
+  const wireBody: Record<string, unknown> =
+    op === "finalize" ? Object.fromEntries(Object.entries(body).filter(([k]) => k !== "mediaId" && k !== "deletionId")) : body;
+  // U-03 T9: drain rides signed path segments on an empty-body GET.
+  const path =
+    op === "finalize"
+      ? finalizePath(mediaId, deletionId)
+      : op === "drain"
+        ? `/_internal/v1/deletions/${encodeURIComponent(mediaId)}/${encodeURIComponent(deletionId)}/drain-status`
+        : OP_PATH[op as Exclude<DeletionOp, "finalize" | "drain">];
+  const rawBody = opts.rawBody ?? JSON.stringify(wireBody);
+  const idem = opts.idem ?? idemKey(op, mediaId, deletionId);
+  const res = await SELF.fetch(await sign(path, op === "drain" ? "GET" : "POST", idem, op === "drain" ? "" : rawBody));
   return { status: res.status, body: (await res.json()) as Record<string, unknown> };
 }
 
@@ -614,5 +635,178 @@ describe("Slice 262 finalize + Begin redelivery (Slice 234 Task 7)", () => {
     expect((await facade(media).fenceStatus()).fanoutComplete).toBe(true);
     expect((await seeded.stub.deletionFenceStatus(media)).fenced).toBe(true);
     expect((await seeded.stub.resolveGrant("fp-262-c5"))?.status).toBe("REVOKED");
+  });
+});
+
+// ---------------------------------------------------------------------
+// T8 finalize path-param dispatch (2026-12-09-t8-finalize-path, Task 2):
+// identity moves from the JSON body to signed URL segments
+// (POST /_internal/v1/deletions/{mediaId}/{deletionId}/finalize, each
+// segment encodeURIComponent-encoded; key `${mediaId}:${deletionId}:finalize`
+// from the original ids; body carries only deleteAttestation).
+// Gateway: capture raw segments -> authenticate -> decode -> validate.
+// ---------------------------------------------------------------------
+
+async function callFinalizeRaw(
+  path: string,
+  idem: string,
+  rawBody: string,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const res = await SELF.fetch(await sign(path, "POST", idem, rawBody));
+  return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+}
+
+async function begunAndDrained(media: string): Promise<void> {
+  const begun = await callDeletion("begin", { mediaId: media, deletionId: DEL_A });
+  expect(begun.status).toBe(200);
+  const drained = await callDeletion("drain", { mediaId: media, deletionId: DEL_A });
+  expect(drained.status).toBe(200);
+  expect(drained.body.state).toBe("COMPLETED");
+}
+
+describe("T8 finalize path-param dispatch", () => {
+  it("successful finalize on the segment route + repeat ack (attestation-only body)", async () => {
+    const media = "t8-success-media";
+    await begunAndDrained(media);
+    const rawBody = JSON.stringify({ deleteAttestation: { deletedAt: new Date(Date.now() - 60_000).toISOString() } });
+    const first = await callFinalizeRaw(finalizePath(media, DEL_A), idemKey("finalize", media, DEL_A), rawBody);
+    expect(first.status).toBe(200);
+    expect(first.body).toEqual({ success: true, state: "FINALIZED", deletionId: DEL_A });
+
+    const repeat = await callFinalizeRaw(finalizePath(media, DEL_A), idemKey("finalize", media, DEL_A), rawBody);
+    expect(repeat.status).toBe(200);
+    expect(repeat.body).toEqual({ success: true, state: "FINALIZED", deletionId: DEL_A });
+  });
+
+  it("legacy body-only finalize route -> enveloped 404, drained state unchanged", async () => {
+    const media = "t8-legacy-media";
+    await begunAndDrained(media);
+    const rawBody = JSON.stringify({
+      mediaId: media,
+      deletionId: DEL_A,
+      deleteAttestation: { deletedAt: new Date(Date.now() - 60_000).toISOString() },
+    });
+    const res = await callFinalizeRaw("/_internal/v1/deletions/finalize", idemKey("finalize", media, DEL_A), rawBody);
+    expect(res.status).toBe(404);
+    expectInternalEnvelope(res.body, "NOT_FOUND", "The requested resource was not found.", false);
+    expect((await facade(media).fenceStatus()).state).toBe("DRAINED");
+  });
+
+  it("wrong method on the segment route -> 405 enveloped + Allow: POST", async () => {
+    const res = await SELF.fetch(`https://media.viapost.net${finalizePath("t8-method-media", DEL_A)}`, { method: "GET" });
+    expect(res.status).toBe(405);
+    expectInternalEnvelope(
+      (await res.json()) as Record<string, unknown>,
+      "METHOD_NOT_ALLOWED",
+      "The method is not allowed.",
+      false,
+    );
+    expect(res.headers.get("Allow")).toContain("POST");
+  });
+
+  it("signature binds to the pathname: tampered segment after signing -> 401 INVALID_SIGNATURE", async () => {
+    const media = "t8-sigbind-media";
+    const other = "t8-sigbind-other";
+    const rawBody = JSON.stringify({ deleteAttestation: { deletedAt: new Date(Date.now() - 60_000).toISOString() } });
+    const signed = await sign(finalizePath(media, DEL_A), "POST", idemKey("finalize", media, DEL_A), rawBody);
+    const tampered = new Request(`https://media.viapost.net${finalizePath(other, DEL_A)}`, {
+      method: "POST",
+      headers: signed.headers,
+      body: rawBody,
+    });
+    const res = await SELF.fetch(tampered);
+    expect(res.status).toBe(401);
+    expectInternalEnvelope(
+      (await res.json()) as Record<string, unknown>,
+      "INVALID_SIGNATURE",
+      "The request signature is invalid.",
+      false,
+    );
+  });
+
+  it("key mismatch vs decoded path ids -> 409 IDEMPOTENCY_KEY_MISMATCH", async () => {
+    const media = "t8-keymismatch-media";
+    const rawBody = JSON.stringify({ deleteAttestation: { deletedAt: new Date(Date.now() - 60_000).toISOString() } });
+    const res = await callFinalizeRaw(finalizePath(media, DEL_A), "t8-wrong-idem-key", rawBody);
+    expect(res.status).toBe(409);
+    expectInternalEnvelope(res.body, "IDEMPOTENCY_KEY_MISMATCH", "The idempotency key does not match the request.", false);
+  });
+
+  it("malformed segment rejected after auth: authenticated %zz -> 400 INVALID_DELETION; unauthenticated %zz -> 401 (no pre-auth decode)", async () => {
+    const rawBody = JSON.stringify({ deleteAttestation: { deletedAt: new Date(Date.now() - 60_000).toISOString() } });
+    const malformedPath = `/_internal/v1/deletions/%zz/${DEL_A}/finalize`;
+    const authed = await callFinalizeRaw(malformedPath, `decoded-media:${DEL_A}:finalize`, rawBody);
+    expect(authed.status).toBe(400);
+    expectInternalEnvelope(authed.body, "INVALID_DELETION", "The deletion request is invalid.", false);
+
+    const nonUuid = await callFinalizeRaw(
+      `/_internal/v1/deletions/t8-nonuuid-media/not-a-uuid/finalize`,
+      "t8-nonuuid-media:not-a-uuid:finalize",
+      rawBody,
+    );
+    expect(nonUuid.status).toBe(400);
+    expectInternalEnvelope(nonUuid.body, "INVALID_DELETION", "The deletion request is invalid.", false);
+
+    const unauthenticated = await SELF.fetch(`https://media.viapost.net${malformedPath}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: rawBody,
+    });
+    expect(unauthenticated.status).toBe(401);
+    expectInternalEnvelope(
+      (await unauthenticated.json()) as Record<string, unknown>,
+      "MISSING_AUTHENTICATION_HEADERS",
+      "Authentication headers are missing.",
+      false,
+    );
+  });
+
+  it("encoded slash segment decodes to an invalid id -> 400 INVALID_DELETION", async () => {
+    const rawBody = JSON.stringify({ deleteAttestation: { deletedAt: new Date(Date.now() - 60_000).toISOString() } });
+    // Original mediaId "a/b" encodes to segment "a%2Fb"; the signed key is
+    // derived from the original (decoded) ids, per the T8 contract.
+    const path = `/_internal/v1/deletions/${encodeURIComponent("t8/a-b")}/${DEL_A}/finalize`;
+    const res = await callFinalizeRaw(path, `t8/a-b:${DEL_A}:finalize`, rawBody);
+    expect(res.status).toBe(400);
+    expectInternalEnvelope(res.body, "INVALID_DELETION", "The deletion request is invalid.", false);
+  });
+
+  it("contradictory body ids -> 400 INVALID_DELETION; matching duplicate body ids accepted (path identity wins)", async () => {
+    const media = "t8-bodyids-media";
+    await begunAndDrained(media);
+    const deletedAt = new Date(Date.now() - 60_000).toISOString();
+
+    const wrongMedia = await callFinalizeRaw(
+      finalizePath(media, DEL_A),
+      idemKey("finalize", media, DEL_A),
+      JSON.stringify({ mediaId: "t8-bodyids-other", deletionId: DEL_A, deleteAttestation: { deletedAt } }),
+    );
+    expect(wrongMedia.status).toBe(400);
+    expectInternalEnvelope(wrongMedia.body, "INVALID_DELETION", "The deletion request is invalid.", false);
+
+    const wrongDeletion = await callFinalizeRaw(
+      finalizePath(media, DEL_A),
+      idemKey("finalize", media, DEL_A),
+      JSON.stringify({ mediaId: media, deletionId: DEL_B, deleteAttestation: { deletedAt } }),
+    );
+    expect(wrongDeletion.status).toBe(400);
+    expectInternalEnvelope(wrongDeletion.body, "INVALID_DELETION", "The deletion request is invalid.", false);
+
+    const matching = await callFinalizeRaw(
+      finalizePath(media, DEL_A),
+      idemKey("finalize", media, DEL_A),
+      JSON.stringify({ mediaId: media, deletionId: DEL_A, deleteAttestation: { deletedAt } }),
+    );
+    expect(matching.status).toBe(200);
+    expect(matching.body).toEqual({ success: true, state: "FINALIZED", deletionId: DEL_A });
+  });
+
+  it("template-only path telemetry: media.path span attribute uses the finalize template, never actual ids", () => {
+    // Source-locus pin (the workerd test pool does not surface span
+    // attributes in-process; mirrors the retained-version source-guard
+    // idiom): the exported fetch handler must set media.path to the
+    // literal route template when the finalize segment route matches.
+    const src = String(worker.fetch);
+    expect(src).toMatch(/media\.path[\s\S]{0,300}\/_internal\/v1\/deletions\/\{mediaId\}\/\{deletionId\}\/finalize/);
   });
 });

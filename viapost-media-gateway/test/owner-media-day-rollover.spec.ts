@@ -84,7 +84,7 @@ type DOStub = {
   snapshot(): Promise<{ activeRows: number; settledMarkers: number; usageRow: UsageRow | null }>;
   settle(streamId: string, enqueuedBytes: number, nowMs?: number): Promise<{ status: string; deliveredBytes?: number }>;
   recoverLease(streamId: string, nowMs?: number): Promise<{ status: string; uncertainBytes?: number }>;
-  capturePendingSubmissions(): Promise<{ date: string; revision: number }[]>;
+  capturePendingSubmissions(): Promise<{ date: string; revision: number; deliveredBytes: number; reservedBytes: number; uncertainBytes: number }[]>;
   ackSubmissions(acks: { date: string; revision: number }[]): Promise<{ acked: number; watermark: number }>;
   syncWatermark(): Promise<number>;
 };
@@ -148,7 +148,7 @@ describe("OwnerMediaDO day-rollover characterization (slice 63, OD-6 evidence)",
     expect(snap.activeRows).toBe(2);
     expect(snap.usageRow).toEqual({ date: D2, revision: 1, reservedBytes: 50, deliveredBytes: 0, uncertainBytes: 0 });
     // Capture surface only ever offers lastDay: the D1 (D1,1) pair is gone.
-    expect(await o.capturePendingSubmissions()).toEqual([{ date: D2, revision: 1 }]);
+    expect(await o.capturePendingSubmissions()).toEqual([{ date: D2, revision: 1, deliveredBytes: 0, reservedBytes: 50, uncertainBytes: 0 }]);
 
     // Settle the D1 stream on D2 (nowMs on D2; settle has no date input).
     const settled = await o.settle("roll63-a", 30, T_D2_EARLY + 60_000);
@@ -266,7 +266,7 @@ describe("OwnerMediaDO day-rollover characterization (slice 63, OD-6 evidence)",
     // The never-captured D1 revision 4 is not offered for sync, ever, from
     // this surface — SPEC (P0-05-R02 per-day rows, P0-18-R02/R03 per-date
     // snapshots) would retain (D1, 4) as pending.
-    expect(await o.capturePendingSubmissions()).toEqual([{ date: D2, revision: 1 }]);
+    expect(await o.capturePendingSubmissions()).toEqual([{ date: D2, revision: 1, deliveredBytes: 0, reservedBytes: 1000, uncertainBytes: 0 }]);
     expect(await o.syncWatermark()).toBe(0);
 
     // Switch BACK to D1: usageFor replaces the D2 row with a fresh zeroed D1
@@ -286,7 +286,7 @@ describe("OwnerMediaDO day-rollover characterization (slice 63, OD-6 evidence)",
 
     expect((await admit(o, "roll63-v-a", D1, 10, T_D1_LATE)).usageRevision).toBe(1);
     expect((await admit(o, "roll63-v-b", D1, 10, T_D1_LATE)).usageRevision).toBe(2);
-    expect(await o.capturePendingSubmissions()).toEqual([{ date: D1, revision: 2 }]);
+    expect(await o.capturePendingSubmissions()).toEqual([{ date: D1, revision: 2, deliveredBytes: 0, reservedBytes: 20, uncertainBytes: 0 }]);
     const acked = await o.ackSubmissions([{ date: D1, revision: 2 }]);
     expect(acked.acked).toBe(1);
     expect(await o.syncWatermark()).toBe(2);
@@ -299,7 +299,7 @@ describe("OwnerMediaDO day-rollover characterization (slice 63, OD-6 evidence)",
     const c = await admit(o, "roll63-v-c", D2, 10, T_D2_EARLY);
     expect(c.usageRevision).toBe(1);
     expect(await o.syncWatermark()).toBe(0);
-    expect(await o.capturePendingSubmissions()).toEqual([{ date: D2, revision: 1 }]);
+    expect(await o.capturePendingSubmissions()).toEqual([{ date: D2, revision: 1, deliveredBytes: 0, reservedBytes: 10, uncertainBytes: 0 }]);
     expect((await admit(o, "roll63-v-d", D2, 10, T_D2_EARLY)).usageRevision).toBe(2);
 
     // Switch back to D1: the fresh D1 row restarts at revision 1, but
@@ -319,12 +319,12 @@ describe("OwnerMediaDO day-rollover characterization (slice 63, OD-6 evidence)",
     const o = owner("user:roll63-orphan-capture:owner");
 
     expect((await admit(o, "roll63-o-a", D1, 10, T_D1_LATE)).usageRevision).toBe(1);
-    expect(await o.capturePendingSubmissions()).toEqual([{ date: D1, revision: 1 }]);
+    expect(await o.capturePendingSubmissions()).toEqual([{ date: D1, revision: 1, deliveredBytes: 0, reservedBytes: 10, uncertainBytes: 0 }]);
 
     // Rollover: capture now offers only the D2 pair; the captured-but-unsent
     // D1 boundary is no longer reachable from the capture surface.
     expect((await admit(o, "roll63-o-b", D2, 10, T_D2_EARLY)).usageRevision).toBe(1);
-    expect(await o.capturePendingSubmissions()).toEqual([{ date: D2, revision: 1 }]);
+    expect(await o.capturePendingSubmissions()).toEqual([{ date: D2, revision: 1, deliveredBytes: 0, reservedBytes: 10, uncertainBytes: 0 }]);
 
     // ACTUAL: acking the orphaned D1 pair still advances syncedRevisions[D1]
     // (pendingCapture map survives rollover), yet the returned watermark is

@@ -94,7 +94,7 @@ async function signedRequest(opts: {
   const ts = String(nowSeconds());
   const sha = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(RAW_BODY));
   const hex = Array.from(new Uint8Array(sha)).map((b) => b.toString(16).padStart(2, "0")).join("");
-  const canonical = ["viapost-media-gateway-request-v1", opts.keyId, ts, "POST", PATH, opts.idempotencyKey, hex].join("\n");
+  const canonical = ["viapost-media-gateway-request-v1", "viapost-media:local:be-to-gw:v1", opts.keyId, ts, "POST", PATH, opts.idempotencyKey, hex].join("\n");
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(canonical));
   const sigHex = Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, "0")).join("");

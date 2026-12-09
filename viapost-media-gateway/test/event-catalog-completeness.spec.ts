@@ -287,14 +287,19 @@ async function sign(path: string, method: string, idem: string, rawBody: string,
   const ts = String(Math.floor(Date.now() / 1000));
   const sha = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rawBody));
   const hex = Array.from(new Uint8Array(sha)).map((b) => b.toString(16).padStart(2, "0")).join("");
-  const canonical = ["viapost-media-gateway-request-v1", KEY_ID, ts, method, path, idem, hex].join("\n");
+  const canonical = ["viapost-media-gateway-request-v1", "viapost-media:local:be-to-gw:v1", KEY_ID, ts, method, path, idem, hex].join("\n");
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(canonical));
   const sigHex = Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  const headers: Record<string, string> = {
+    "X-Viapost-Key-Id": KEY_ID, "X-Viapost-Timestamp": ts, "X-Viapost-Signature": sigHex, "Idempotency-Key": idem,
+  };
+  // U-03 T9: the route-scoped drain GET omits Content-Type and body.
+  if (method !== "GET") headers["Content-Type"] = "application/json";
   return new Request(`https://media.viapost.net${path}`, {
     method,
-    headers: { "Content-Type": "application/json", "X-Viapost-Key-Id": KEY_ID, "X-Viapost-Timestamp": ts, "X-Viapost-Signature": sigHex, "Idempotency-Key": idem },
-    body: rawBody,
+    headers,
+    body: method === "GET" ? undefined : rawBody,
   });
 }
 
@@ -606,14 +611,16 @@ async function callDeletionS267(
   mediaId: string,
   extra: Record<string, unknown> = {},
 ): Promise<Response> {
+  // T8: finalize ids ride signed URL segments; body carries only `extra`.
   const path =
     op === "begin"
       ? "/_internal/v1/deletions/begin"
       : op === "drain"
-        ? "/_internal/v1/deletions/drain-status"
-        : "/_internal/v1/deletions/finalize";
-  const rawBody = JSON.stringify({ mediaId, deletionId: DELETION_ID_S267, ...extra });
-  return SELF.fetch(await sign(path, "POST", `${mediaId}:${DELETION_ID_S267}:${op}`, rawBody));
+        ? `/_internal/v1/deletions/${encodeURIComponent(mediaId)}/${encodeURIComponent(DELETION_ID_S267)}/drain-status`
+        : `/_internal/v1/deletions/${encodeURIComponent(mediaId)}/${encodeURIComponent(DELETION_ID_S267)}/finalize`;
+  // U-03 T9: drain is an empty-body GET; other ops keep their POST body.
+  const rawBody = op === "drain" ? "" : JSON.stringify(op === "finalize" ? { ...extra } : { mediaId, deletionId: DELETION_ID_S267, ...extra });
+  return SELF.fetch(await sign(path, op === "drain" ? "GET" : "POST", `${mediaId}:${DELETION_ID_S267}:${op}`, rawBody));
 }
 
 describe("Slice 267 gap pins — media.deletion.begin", () => {

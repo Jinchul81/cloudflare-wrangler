@@ -44,20 +44,22 @@ async function sign(
   const signingTimestamp = opts.signingTimestamp ?? timestamp;
   const sha = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rawBody));
   const hex = Array.from(new Uint8Array(sha)).map((b) => b.toString(16).padStart(2, "0")).join("");
-  const canonical = ["viapost-media-gateway-request-v1", keyId, signingTimestamp, method, path, idem, hex].join("\n");
+  const canonical = ["viapost-media-gateway-request-v1", "viapost-media:local:be-to-gw:v1", keyId, signingTimestamp, method, path, idem, hex].join("\n");
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(canonical));
   const sigHex = Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  const headers: Record<string, string> = {
+    "X-Viapost-Key-Id": keyId,
+    "X-Viapost-Timestamp": timestamp,
+    "X-Viapost-Signature": sigHex,
+    "Idempotency-Key": idem,
+  };
+  // U-03 T9: the route-scoped drain GET omits Content-Type and body.
+  if (method !== "GET") headers["Content-Type"] = opts.contentType ?? "application/json";
   return new Request(`https://media.viapost.net${path}`, {
     method,
-    headers: {
-      "Content-Type": opts.contentType ?? "application/json",
-      "X-Viapost-Key-Id": keyId,
-      "X-Viapost-Timestamp": timestamp,
-      "X-Viapost-Signature": sigHex,
-      "Idempotency-Key": idem,
-    },
-    body: rawBody,
+    headers,
+    body: method === "GET" ? undefined : rawBody,
   });
 }
 
@@ -259,8 +261,13 @@ describe("Slice 304 T2 — grant handler enveloped cells (400 / 409-unified / 50
 
 describe("Slice 304 T2 — deletion handler enveloped cells (400 / 404 / 409-unified / 503)", () => {
   const beginPath = "/_internal/v1/deletions/begin";
-  const drainPath = "/_internal/v1/deletions/drain-status";
-  const finalizePath = "/_internal/v1/deletions/finalize";
+  // U-03 T9: drain identity rides signed URL segments on an empty-body GET.
+  const drainPath = (mediaId: string, deletionId: string) =>
+    `/_internal/v1/deletions/${encodeURIComponent(mediaId)}/${encodeURIComponent(deletionId)}/drain-status`;
+  // T8: finalize identity rides signed URL segments (encoded per segment);
+  // the legacy body-only route is retired (404 pin below).
+  const finalizePath = (mediaId: string, deletionId: string) =>
+    `/_internal/v1/deletions/${encodeURIComponent(mediaId)}/${encodeURIComponent(deletionId)}/finalize`;
   const idem = (op: string, mediaId: string, deletionId: string) => `${mediaId}:${deletionId}:${op}`;
 
   it("400 INVALID_DELETION enveloped (empty mediaId)", async () => {
@@ -282,7 +289,7 @@ describe("Slice 304 T2 — deletion handler enveloped cells (400 / 404 / 409-uni
   it("400 INVALID_DELETE_ATTESTATION stays 400 enveloped (finalize without attestation)", async () => {
     const media = "s304-attest-media";
     const res = await SELF.fetch(
-      await sign(finalizePath, "POST", idem("finalize", media, DEL_A), JSON.stringify({ mediaId: media, deletionId: DEL_A })),
+      await sign(finalizePath(media, DEL_A), "POST", idem("finalize", media, DEL_A), JSON.stringify({})),
     );
     await expectEnvelope(res, 400, "INVALID_DELETE_ATTESTATION", MSG.INVALID_DELETE_ATTESTATION, false);
   });
@@ -290,7 +297,7 @@ describe("Slice 304 T2 — deletion handler enveloped cells (400 / 404 / 409-uni
   it("404 NOT_FOUND enveloped (drain of unknown deletion)", async () => {
     const media = "s304-unknown-media";
     const res = await SELF.fetch(
-      await sign(drainPath, "POST", idem("drain", media, DEL_A), JSON.stringify({ mediaId: media, deletionId: DEL_A })),
+      await sign(drainPath(media, DEL_A), "GET", idem("drain", media, DEL_A), ""),
     );
     await expectEnvelope(res, 404, "NOT_FOUND", MSG.NOT_FOUND, false);
   });
@@ -315,10 +322,10 @@ describe("Slice 304 T2 — deletion handler enveloped cells (400 / 404 / 409-uni
     expect(begun.status).toBe(200);
     const res = await SELF.fetch(
       await sign(
-        finalizePath,
+        finalizePath(media, DEL_A),
         "POST",
         idem("finalize", media, DEL_A),
-        JSON.stringify({ mediaId: media, deletionId: DEL_A, deleteAttestation: { deletedAt: new Date(Date.now() - 60_000).toISOString() } }),
+        JSON.stringify({ deleteAttestation: { deletedAt: new Date(Date.now() - 60_000).toISOString() } }),
       ),
     );
     await expectEnvelope(res, 409, "DELETION_NOT_DRAINED", MSG.DELETION_NOT_DRAINED, false);
@@ -353,6 +360,99 @@ describe("Slice 304 T2 — deletion handler enveloped cells (400 / 404 / 409-uni
     } finally {
       ns.getByName = original;
     }
+  });
+});
+
+describe("T8 finalize path — enveloped dispatch cells", () => {
+  const beginPath = "/_internal/v1/deletions/begin";
+  // U-03 T9: drain identity rides signed URL segments on an empty-body GET.
+  const drainPath = (mediaId: string, deletionId: string) =>
+    `/_internal/v1/deletions/${encodeURIComponent(mediaId)}/${encodeURIComponent(deletionId)}/drain-status`;
+  const finalizePath = (mediaId: string, deletionId: string) =>
+    `/_internal/v1/deletions/${encodeURIComponent(mediaId)}/${encodeURIComponent(deletionId)}/finalize`;
+  const idem = (op: string, mediaId: string, deletionId: string) => `${mediaId}:${deletionId}:${op}`;
+  const attestation = () => JSON.stringify({ deleteAttestation: { deletedAt: new Date(Date.now() - 60_000).toISOString() } });
+
+  async function begunAndDrained(media: string): Promise<void> {
+    const begun = await SELF.fetch(
+      await sign(beginPath, "POST", idem("begin", media, DEL_A), JSON.stringify({ mediaId: media, deletionId: DEL_A })),
+    );
+    expect(begun.status).toBe(200);
+    const drained = await SELF.fetch(
+      await sign(drainPath(media, DEL_A), "GET", idem("drain", media, DEL_A), ""),
+    );
+    expect(drained.status).toBe(200);
+  }
+
+  it("legacy body-only finalize route -> 404 NOT_FOUND enveloped (drained media, would-be 200 shape)", async () => {
+    const media = "t8-env-legacy-media";
+    await begunAndDrained(media);
+    const res = await SELF.fetch(
+      await sign(
+        "/_internal/v1/deletions/finalize",
+        "POST",
+        idem("finalize", media, DEL_A),
+        JSON.stringify({ mediaId: media, deletionId: DEL_A, deleteAttestation: { deletedAt: new Date(Date.now() - 60_000).toISOString() } }),
+      ),
+    );
+    await expectEnvelope(res, 404, "NOT_FOUND", MSG.NOT_FOUND, false);
+  });
+
+  it("wrong method on segment finalize route -> 405 METHOD_NOT_ALLOWED enveloped + Allow: POST", async () => {
+    const res = await SELF.fetch(`https://media.viapost.net${finalizePath("t8-env-method-media", DEL_A)}`, { method: "GET" });
+    await expectEnvelope(res, 405, "METHOD_NOT_ALLOWED", MSG.METHOD_NOT_ALLOWED, false);
+    expect(res.headers.get("Allow")).toContain("POST");
+  });
+
+  it("signature binds to pathname: tampered segment -> 401 INVALID_SIGNATURE enveloped", async () => {
+    const media = "t8-env-sig-media";
+    const rawBody = attestation();
+    const signed = await sign(finalizePath(media, DEL_A), "POST", idem("finalize", media, DEL_A), rawBody);
+    const tampered = new Request(`https://media.viapost.net${finalizePath("t8-env-sig-other", DEL_A)}`, {
+      method: "POST",
+      headers: signed.headers,
+      body: rawBody,
+    });
+    const res = await SELF.fetch(tampered);
+    await expectEnvelope(res, 401, "INVALID_SIGNATURE", MSG.INVALID_SIGNATURE, false);
+  });
+
+  it("key mismatch vs decoded path ids -> 409 IDEMPOTENCY_KEY_MISMATCH enveloped", async () => {
+    const media = "t8-env-key-media";
+    const res = await SELF.fetch(await sign(finalizePath(media, DEL_A), "POST", "t8-env-wrong-idem", attestation()));
+    await expectEnvelope(res, 409, "IDEMPOTENCY_KEY_MISMATCH", MSG.IDEMPOTENCY_KEY_MISMATCH, false);
+  });
+
+  it("malformed percent segment after auth -> 400 INVALID_DELETION enveloped; without auth -> 401 (no pre-auth decode)", async () => {
+    const malformedPath = `/_internal/v1/deletions/%zz/${DEL_A}/finalize`;
+    const authed = await SELF.fetch(await sign(malformedPath, "POST", `x:${DEL_A}:finalize`, attestation()));
+    await expectEnvelope(authed, 400, "INVALID_DELETION", MSG.INVALID_DELETION, false);
+
+    const unauthenticated = await SELF.fetch(`https://media.viapost.net${malformedPath}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: attestation(),
+    });
+    await expectEnvelope(unauthenticated, 401, "MISSING_AUTHENTICATION_HEADERS", MSG.MISSING_AUTHENTICATION_HEADERS, false);
+  });
+
+  it("encoded slash segment -> 400 INVALID_DELETION enveloped", async () => {
+    const path = `/_internal/v1/deletions/${encodeURIComponent("t8/env-x")}/${DEL_A}/finalize`;
+    const res = await SELF.fetch(await sign(path, "POST", `t8/env-x:${DEL_A}:finalize`, attestation()));
+    await expectEnvelope(res, 400, "INVALID_DELETION", MSG.INVALID_DELETION, false);
+  });
+
+  it("contradictory body ids -> 400 INVALID_DELETION enveloped", async () => {
+    const media = "t8-env-bodyids-media";
+    const res = await SELF.fetch(
+      await sign(
+        finalizePath(media, DEL_A),
+        "POST",
+        idem("finalize", media, DEL_A),
+        JSON.stringify({ mediaId: media, deletionId: DEL_B, deleteAttestation: { deletedAt: new Date(Date.now() - 60_000).toISOString() } }),
+      ),
+    );
+    await expectEnvelope(res, 400, "INVALID_DELETION", MSG.INVALID_DELETION, false);
   });
 });
 

@@ -45,6 +45,7 @@ async function backendSignature(
   const bodyHash = await sha256Hex(new TextEncoder().encode(input.rawBody));
   const canonical = [
     "viapost-media-gateway-request-v1",
+    "viapost-media:local:be-to-gw:v1",
     input.keyId,
     input.timestamp,
     input.method,
@@ -201,9 +202,10 @@ describe("P0-06-R02 direction separation negatives (logical part)", () => {
       rawBody: '{"hello":"world"}',
     };
     const backendSig = await backendSignature(SHARED_SECRET, backendInput);
+    const { rawBody: backendRawBody, ...backendRest } = backendInput;
     // Positive control: the backend signature validates in its own direction.
     expect(
-      await verifyBackendSignature({ secret: SHARED_SECRET, ...backendInput, signature: backendSig }),
+      await verifyBackendSignature({ secret: SHARED_SECRET, audience: "viapost-media:local:be-to-gw:v1", ...backendRest, rawBodyBytes: new TextEncoder().encode(backendRawBody), signature: backendSig }),
     ).toBe(true);
 
     const grantToken = await signToken(SHARED_SECRET, 7, ROUTING, AUDIENCE, FILENAME);
@@ -223,7 +225,7 @@ describe("P0-06-R02 direction separation negatives (logical part)", () => {
     // Grant-token MAC presented as a backend signature -> must not validate.
     const grantMacHex = bytesToHex(decoded.slice(decoded.length - 32));
     expect(
-      await verifyBackendSignature({ secret: SHARED_SECRET, ...backendInput, signature: grantMacHex }),
+      await verifyBackendSignature({ secret: SHARED_SECRET, audience: "viapost-media:local:be-to-gw:v1", ...backendRest, rawBodyBytes: new TextEncoder().encode(backendRawBody), signature: grantMacHex }),
     ).toBe(false);
   });
 
@@ -239,11 +241,12 @@ describe("P0-06-R02 direction separation negatives (logical part)", () => {
       rawBody: '{"hello":"world"}',
     };
     const sigT1 = await backendSignature(BACKEND_SECRET_1, { ...base, timestamp: "1700000000" });
+    const { rawBody, ...baseRest } = base;
     expect(
-      await verifyBackendSignature({ secret: BACKEND_SECRET_1, ...base, timestamp: "1700000000", signature: sigT1 }),
+      await verifyBackendSignature({ secret: BACKEND_SECRET_1, audience: "viapost-media:local:be-to-gw:v1", ...baseRest, timestamp: "1700000000", rawBodyBytes: new TextEncoder().encode(rawBody), signature: sigT1 }),
     ).toBe(true);
     expect(
-      await verifyBackendSignature({ secret: BACKEND_SECRET_1, ...base, timestamp: "1700003600", signature: sigT1 }),
+      await verifyBackendSignature({ secret: BACKEND_SECRET_1, audience: "viapost-media:local:be-to-gw:v1", ...baseRest, timestamp: "1700003600", rawBodyBytes: new TextEncoder().encode(rawBody), signature: sigT1 }),
     ).toBe(false);
   });
 });

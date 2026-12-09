@@ -1,0 +1,30 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+
+  "name": "viapost-media-reader-dev",
+
+  "main": "src/index.ts",
+
+  "compatibility_date": "2026-12-06",
+
+  "workers_dev": true,
+  "preview_urls": false,
+
+  "cache": {
+    "enabled": true
+  },
+
+  "r2_buckets": [
+    {
+      "binding": "MEDIA_BUCKET",
+      "bucket_name": "viapost-media-dev"
+    }
+  ],
+
+  "services": [
+    {
+      "binding": "SELF",
+      "service": "viapost-media-reader-dev"
+    }
+  ]
+}
