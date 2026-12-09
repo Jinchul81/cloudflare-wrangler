@@ -110,11 +110,31 @@ async function expectFreshnessPass(res: Response): Promise<void> {
   expect(body.error).toBeUndefined();
 }
 
+// Slice 307 (Slice 292 T2 finishing pass): internal-plane errors are
+// enveloped per plan §2.2/§2.3 — `{error:{code,message,requestId,
+// retryable}}` with the fixed per-code catalogue message and
+// retryable=false for 401. This shared helper serves every 401 cell in
+// this file (REQUEST_TIMESTAMP_EXPIRED / INVALID_SIGNATURE migrated by
+// Slice 307; INVALID_KEY_ID / MISSING_AUTHENTICATION_HEADERS already
+// enveloped by Slice 306), so all of those cells assert the envelope.
+const AUTH_ERROR_MESSAGES: Readonly<Record<string, string>> = {
+  MISSING_AUTHENTICATION_HEADERS: "Authentication headers are missing.",
+  INVALID_KEY_ID: "The signing key is not recognized.",
+  REQUEST_TIMESTAMP_EXPIRED: "The request timestamp has expired.",
+  INVALID_SIGNATURE: "The request signature is invalid.",
+};
+
 async function expectAuthError(res: Response, code: string): Promise<void> {
-  const body = (await res.json()) as { success?: boolean; error?: string };
   expect(res.status).toBe(401);
-  expect(body.success).toBe(false);
-  expect(body.error).toBe(code);
+  const body = (await res.json()) as {
+    error: { code: string; message: string; requestId: string; retryable: boolean };
+  };
+  expect(Object.keys(body)).toEqual(["error"]);
+  expect(Object.keys(body.error).sort()).toEqual(["code", "message", "requestId", "retryable"]);
+  expect(body.error.code).toBe(code);
+  expect(body.error.message).toBe(AUTH_ERROR_MESSAGES[code]);
+  expect(body.error.retryable).toBe(false);
+  expect(body.error.requestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 }
 
 describe("backend timestamp freshness (HTTP level, settle-drain)", () => {

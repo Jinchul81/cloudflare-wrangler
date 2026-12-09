@@ -172,11 +172,11 @@ async function signGrantPost(uuid: string, rawBody: string): Promise<Request> {
   const ts = String(Math.floor(Date.now() / 1000));
   const sha = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rawBody));
   const hex = Array.from(new Uint8Array(sha)).map((b) => b.toString(16).padStart(2, "0")).join("");
-  const canonical = ["viapost-media-gateway-request-v1", KEY_ID, ts, "POST", "/_internal/v1/grants", uuid, hex].join("\n");
+  const canonical = ["viapost-media-gateway-request-v1", KEY_ID, ts, "POST", "/_internal/v1/grants/ensure", uuid, hex].join("\n");
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(BACKEND_SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(canonical));
   const sigHex = Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, "0")).join("");
-  return new Request("https://media.viapost.net/_internal/v1/grants", {
+  return new Request("https://media.viapost.net/_internal/v1/grants/ensure", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",

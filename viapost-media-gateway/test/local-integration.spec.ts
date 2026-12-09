@@ -118,10 +118,17 @@ async function backendGrantBody(args: {
   });
 }
 
-type IssueResult = { status: number; url?: string; grantId?: string; error?: string };
+// Slice 308 (Slice 292 T2): internal grant errors are enveloped
+// §2.2/§2.3, so `error` is the envelope object, not a bare code string.
+type IssueResult = {
+  status: number;
+  url?: string;
+  grantId?: string;
+  error?: { code: string; message: string; requestId: string; retryable: boolean };
+};
 
 async function issue(rawBody: string, idem: string): Promise<IssueResult> {
-  const res = await SELF.fetch(await sign("/_internal/v1/grants", "POST", idem, rawBody));
+  const res = await SELF.fetch(await sign("/_internal/v1/grants/ensure", "POST", idem, rawBody));
   const body = (await res.json().catch(() => ({}))) as IssueResult;
   return { status: res.status, url: body.url, grantId: body.grantId, error: body.error };
 }
@@ -261,7 +268,12 @@ describe("P0-23 local cross-repo integration (Gateway-local, Backend-shaped)", (
     const rawB = await backendGrantBody({ uuid, accessMode: "DASHBOARD_PREVIEW", authenticatedUserId: "user-local-b" });
     const rebound = await issue(rawB, uuid);
     expect(rebound.status).toBe(409);
-    expect(rebound.error).toBe("IDEMPOTENCY_KEY_MISMATCH");
+    expect(rebound.error).toBeDefined();
+    expect(Object.keys(rebound.error!).sort()).toEqual(["code", "message", "requestId", "retryable"]);
+    expect(rebound.error!.code).toBe("IDEMPOTENCY_KEY_MISMATCH");
+    expect(rebound.error!.message).toBe("The idempotency key does not match the request.");
+    expect(rebound.error!.retryable).toBe(false);
+    expect(rebound.error!.requestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 
     const got = await SELF.fetch(url);
     expect(got.status).toBe(200);

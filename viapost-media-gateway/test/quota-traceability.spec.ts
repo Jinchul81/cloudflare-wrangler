@@ -87,7 +87,7 @@ function grantBody(tenantId: string, overrides: Record<string, unknown> = {}): s
   });
 }
 async function issueUrl(uuid: string, tenantId: string, overrides: Record<string, unknown> = {}): Promise<string> {
-  const req = await sign("/_internal/v1/grants", "POST", uuid, grantBody(tenantId, { uuid, idempotencyKey: uuid, ...overrides }));
+  const req = await sign("/_internal/v1/grants/ensure", "POST", uuid, grantBody(tenantId, { uuid, idempotencyKey: uuid, ...overrides }));
   const res = await SELF.fetch(req);
   expect(res.status).toBe(200);
   return ((await res.json()) as { url: string }).url;

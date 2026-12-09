@@ -146,6 +146,21 @@ function expectIso(value: unknown): string {
   return s;
 }
 
+// Slice 308 (Slice 292 T2): internal-plane errors are enveloped per
+// plan §2.2/§2.3 — `{error:{code,message,requestId,retryable}}` with the
+// fixed catalogue message (src/http.ts) and retryable by status
+// (true only for 429/500/503). Mirrors the auth-freshness /
+// internal-error-envelope reference idiom, for already-parsed bodies.
+function expectInternalEnvelope(body: Record<string, unknown>, code: string, message: string, retryable: boolean): void {
+  expect(Object.keys(body)).toEqual(["error"]);
+  const error = body.error as { code: string; message: string; requestId: string; retryable: boolean };
+  expect(Object.keys(error).sort()).toEqual(["code", "message", "requestId", "retryable"]);
+  expect(error.code).toBe(code);
+  expect(error.message).toBe(message);
+  expect(error.retryable).toBe(retryable);
+  expect(error.requestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+}
+
 describe("Slice 251 deletion HTTP routes W1/W2/W2b (Task 4)", () => {
   it("cell 1: Begin happy 200 ack; identical re-Begin 200 same ack (idempotent)", async () => {
     const media = "s251-c1-media";
@@ -167,7 +182,7 @@ describe("Slice 251 deletion HTTP routes W1/W2/W2b (Task 4)", () => {
 
     const loser = await callDeletion("begin", { mediaId: media, deletionId: DEL_B });
     expect(loser.status).toBe(409);
-    expect(loser.body).toEqual({ success: false, error: "DELETION_FENCE_MISMATCH" });
+    expectInternalEnvelope(loser.body, "DELETION_FENCE_MISMATCH", "The deletion fence does not match.", false);
 
     const drain = await callDeletion("drain", { mediaId: media, deletionId: DEL_A });
     expect(drain.status).toBe(200);
@@ -220,11 +235,11 @@ describe("Slice 251 deletion HTTP routes W1/W2/W2b (Task 4)", () => {
 
     const wrongId = await callDeletion("drain", { mediaId: media, deletionId: DEL_B });
     expect(wrongId.status).toBe(409);
-    expect(wrongId.body).toEqual({ success: false, error: "DELETION_FENCE_MISMATCH" });
+    expectInternalEnvelope(wrongId.body, "DELETION_FENCE_MISMATCH", "The deletion fence does not match.", false);
 
     const unknown = await callDeletion("drain", { mediaId: "s251-c4-unknown", deletionId: DEL_A });
     expect(unknown.status).toBe(404);
-    expect(unknown.body).toEqual({ success: false, error: "NOT_FOUND" });
+    expectInternalEnvelope(unknown.body, "NOT_FOUND", "The requested resource was not found.", false);
 
     expect(
       (await seeded.stub.settleGrantBytes({ reservationId: "s251-c4-res", bytesForwarded: "1000", completion: "COMPLETED" })).decision,
@@ -259,7 +274,7 @@ describe("Slice 251 deletion HTTP routes W1/W2/W2b (Task 4)", () => {
       deleteAttestation: { deletedAt: validDeletedAt },
     });
     expect(beforeDrain.status).toBe(409);
-    expect(beforeDrain.body).toEqual({ success: false, error: "DELETION_NOT_DRAINED" });
+    expectInternalEnvelope(beforeDrain.body, "DELETION_NOT_DRAINED", "The deletion has not drained.", false);
     // Provably unchanged before any latch exists: direct facade read (no drain poll).
     expect(await facade(media).fenceStatus()).toEqual({
       fenced: true,
@@ -277,7 +292,7 @@ describe("Slice 251 deletion HTTP routes W1/W2/W2b (Task 4)", () => {
 
     const missing = await callDeletion("finalize", { mediaId: media, deletionId: DEL_A });
     expect(missing.status).toBe(400);
-    expect(missing.body).toEqual({ success: false, error: "INVALID_DELETE_ATTESTATION" });
+    expectInternalEnvelope(missing.body, "INVALID_DELETE_ATTESTATION", "The delete attestation is invalid.", false);
 
     const malformed = await callDeletion("finalize", {
       mediaId: media,
@@ -285,7 +300,7 @@ describe("Slice 251 deletion HTTP routes W1/W2/W2b (Task 4)", () => {
       deleteAttestation: { deletedAt: "not-a-date" },
     });
     expect(malformed.status).toBe(400);
-    expect(malformed.body).toEqual({ success: false, error: "INVALID_DELETE_ATTESTATION" });
+    expectInternalEnvelope(malformed.body, "INVALID_DELETE_ATTESTATION", "The delete attestation is invalid.", false);
 
     // State provably unchanged after both rejects: latched evidence identical.
     const redrain = await callDeletion("drain", { mediaId: media, deletionId: DEL_A });
@@ -303,7 +318,7 @@ describe("Slice 251 deletion HTTP routes W1/W2/W2b (Task 4)", () => {
     expect(finalized.body).toEqual({ success: true, state: "FINALIZED", deletionId: DEL_A });
   });
 
-  it("cell 6: auth/validation — unsigned 401 / tampered 401 / idem-mismatch 400 / non-JSON 400 / empty mediaId 400 / non-UUID 400 / GET-on-route pin-actual 405 METHOD_NOT_ALLOWED", async () => {
+  it("cell 6: auth/validation — unsigned 401 / tampered 401 / idem-mismatch 409 / non-JSON 400 / empty mediaId 400 / non-UUID 400 / GET-on-route pin-actual 405 METHOD_NOT_ALLOWED", async () => {
     const media = "s251-c6-media";
 
     // Unsigned -> 401 MISSING_AUTHENTICATION_HEADERS.
@@ -313,10 +328,12 @@ describe("Slice 251 deletion HTTP routes W1/W2/W2b (Task 4)", () => {
       body: JSON.stringify({ mediaId: media, deletionId: DEL_A }),
     });
     expect(unsigned.status).toBe(401);
-    expect((await unsigned.json()) as Record<string, unknown>).toEqual({
-      success: false,
-      error: "MISSING_AUTHENTICATION_HEADERS",
-    });
+    expectInternalEnvelope(
+      (await unsigned.json()) as Record<string, unknown>,
+      "MISSING_AUTHENTICATION_HEADERS",
+      "Authentication headers are missing.",
+      false,
+    );
 
     // Tampered signature -> 401 INVALID_SIGNATURE.
     const tamperedReq = await sign(
@@ -328,16 +345,21 @@ describe("Slice 251 deletion HTTP routes W1/W2/W2b (Task 4)", () => {
     tamperedReq.headers.set("X-Viapost-Signature", "0".repeat(64));
     const tampered = await SELF.fetch(tamperedReq);
     expect(tampered.status).toBe(401);
-    expect((await tampered.json()) as Record<string, unknown>).toEqual({ success: false, error: "INVALID_SIGNATURE" });
+    expectInternalEnvelope(
+      (await tampered.json()) as Record<string, unknown>,
+      "INVALID_SIGNATURE",
+      "The request signature is invalid.",
+      false,
+    );
 
-    // Idempotency-Key not matching body (signature valid for the sent key) -> 400.
+    // Idempotency-Key not matching body (signature valid for the sent key) -> 409 (§2.3 unification).
     const idemMismatch = await callDeletion(
       "begin",
       { mediaId: media, deletionId: DEL_A },
       { idem: "s251-wrong-idem-key" },
     );
-    expect(idemMismatch.status).toBe(400);
-    expect(idemMismatch.body).toEqual({ success: false, error: "IDEMPOTENCY_KEY_MISMATCH" });
+    expect(idemMismatch.status).toBe(409);
+    expectInternalEnvelope(idemMismatch.body, "IDEMPOTENCY_KEY_MISMATCH", "The idempotency key does not match the request.", false);
 
     // Non-JSON body (correctly signed over the raw bytes) -> 400 INVALID_JSON.
     const nonJson = await callDeletion(
@@ -346,30 +368,32 @@ describe("Slice 251 deletion HTTP routes W1/W2/W2b (Task 4)", () => {
       { rawBody: "not-json{" },
     );
     expect(nonJson.status).toBe(400);
-    expect(nonJson.body).toEqual({ success: false, error: "INVALID_JSON" });
+    expectInternalEnvelope(nonJson.body, "INVALID_JSON", "The request body is not valid JSON.", false);
 
     // Empty mediaId -> 400.
     const emptyMedia = await callDeletion("begin", { mediaId: "", deletionId: DEL_A });
     expect(emptyMedia.status).toBe(400);
-    expect(emptyMedia.body).toEqual({ success: false, error: "INVALID_DELETION" });
+    expectInternalEnvelope(emptyMedia.body, "INVALID_DELETION", "The deletion request is invalid.", false);
 
     // mediaId containing a slash -> 400 (validator: no control chars/slash).
     const slashMedia = await callDeletion("begin", { mediaId: "s251/c6", deletionId: DEL_A });
     expect(slashMedia.status).toBe(400);
-    expect(slashMedia.body).toEqual({ success: false, error: "INVALID_DELETION" });
+    expectInternalEnvelope(slashMedia.body, "INVALID_DELETION", "The deletion request is invalid.", false);
 
     // Non-UUID deletionId -> 400.
     const nonUuid = await callDeletion("begin", { mediaId: media, deletionId: "not-a-uuid" });
     expect(nonUuid.status).toBe(400);
-    expect(nonUuid.body).toEqual({ success: false, error: "INVALID_DELETION" });
+    expectInternalEnvelope(nonUuid.body, "INVALID_DELETION", "The deletion request is invalid.", false);
 
     // GET on a deletion route: pin-actual 405 METHOD_NOT_ALLOWED (route method gate).
     const getRes = await SELF.fetch("https://media.viapost.net/_internal/v1/deletions/begin", { method: "GET" });
     expect(getRes.status).toBe(405);
-    expect((await getRes.json()) as Record<string, unknown>).toEqual({
-      success: false,
-      error: "METHOD_NOT_ALLOWED",
-    });
+    expectInternalEnvelope(
+      (await getRes.json()) as Record<string, unknown>,
+      "METHOD_NOT_ALLOWED",
+      "The method is not allowed.",
+      false,
+    );
     expect(getRes.headers.get("Allow")).toContain("POST");
   });
 
@@ -406,7 +430,7 @@ describe("Slice 251 deletion HTTP routes W1/W2/W2b (Task 4)", () => {
     try {
       const first = await callDeletion("begin", { mediaId: media, deletionId: DEL_A });
       expect(first.status).toBe(503);
-      expect(first.body).toEqual({ success: false, error: "DELETION_FANOUT_FAILED" });
+      expectInternalEnvelope(first.body, "DELETION_FANOUT_FAILED", "The deletion fan-out failed.", true);
       expect((await facade(media).fenceStatus()).fanoutComplete).toBe(false);
 
       // The facade fence from the failed attempt is the generation/tombstone source.
@@ -520,7 +544,7 @@ describe("Slice 262 finalize + Begin redelivery (Slice 234 Task 7)", () => {
     // and the original-id drain still returns the latched evidence.
     const third = await callDeletion("finalize", { mediaId: media, deletionId: DEL_C, deleteAttestation: { deletedAt } });
     expect(third.status).toBe(409);
-    expect(third.body).toEqual({ success: false, error: "DELETION_FENCE_MISMATCH" });
+    expectInternalEnvelope(third.body, "DELETION_FENCE_MISMATCH", "The deletion fence does not match.", false);
     expect(await snapshot()).toEqual(afterFirst);
     expect((await facade(media).fenceStatus()).state).toBe("FINALIZED");
 

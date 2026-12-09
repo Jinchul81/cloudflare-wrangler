@@ -43,6 +43,9 @@ export interface GatewayEnv extends Record<string, unknown> {
   MEDIA_PUBLIC_HOSTNAME?: string;
   PUBLIC_MEDIA_BASE_URL?: string;
   MEDIA_ALLOWED_HOSTNAMES?: string;
+  // Dev-smoke only (Slice 293): exact "1" admits strict loopback hosts at
+  // the public gate. Never set in wrangler.jsonc; boot-only (--var) if at all.
+  MEDIA_ALLOW_LOOPBACK_DEV?: string;
 
   MEDIA_READ_MODE?: string;
   // P0-12-R07 reader cache schema version (cache-key namespace segment).
@@ -95,6 +98,28 @@ export function allowedHostnames(env: GatewayEnv): Set<string> {
   const raw = env.MEDIA_ALLOWED_HOSTNAMES;
   if (raw) return new Set(raw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
   return new Set([publicHostname(env).toLowerCase()]);
+}
+
+/** Local-dev loopback allowance (Slice 293): exact "1" only — no trim, no
+ *  truthy coercion. Absent in production (never set in wrangler.jsonc). */
+export function allowLoopbackDev(env: GatewayEnv): boolean {
+  return env.MEDIA_ALLOW_LOOPBACK_DEV === "1";
+}
+
+const LOOPBACK_DEV_HOSTNAMES: ReadonlySet<string> = new Set(["127.0.0.1", "localhost", "::1"]);
+
+/**
+ * Strict loopback-host predicate (Slice 293): exact set membership only —
+ * NOT 127/8, no suffix matching. Bracket normalization is load-bearing:
+ * `url.hostname` for IPv6 loopback is `"[::1]"` (brackets included, proven
+ * in the Slice 294 spike), while the set holds `"::1"`; strip surrounding
+ * `[]` if present, then exact-match. Kept separate from
+ * `allowedHostnames()` above, which stays pure (pin 13b).
+ */
+export function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  const bare = lower.startsWith("[") && lower.endsWith("]") ? lower.slice(1, -1) : lower;
+  return LOOPBACK_DEV_HOSTNAMES.has(bare);
 }
 
 export function activeDeliveryVersion(env: GatewayEnv): number {

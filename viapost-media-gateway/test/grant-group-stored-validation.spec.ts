@@ -105,16 +105,42 @@ async function signedGetUrl(uuid: string, groupId: number): Promise<string> {
 }
 
 /**
- * HTTP layer pin: POST is rejected with the typed 400 code AND a signed
- * follow-up GET for the same uuid finds no stored grant (404), proving
- * zero DO writes reached the stored layer.
+ * HTTP layer pin: POST is rejected with the typed enveloped code (400,
+ * or 409 for IDEMPOTENCY_KEY_MISMATCH per the §2.3 unification — Slice
+ * 308) AND a signed follow-up GET for the same uuid finds no stored
+ * grant (404, public-plane legacy body), proving zero DO writes
+ * reached the stored layer.
  */
+// Slice 308 (Slice 292 T2): internal-plane error catalogue messages
+// (src/http.ts INTERNAL_ERROR_MESSAGES, plan §2.2 rule 1).
+const INTERNAL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
+  INVALID_GRANT: "The grant request is invalid.",
+  INVALID_ACCESS_MODE: "The access mode is invalid.",
+  INVALID_EXPIRATION: "The expiration time is invalid.",
+  GRANT_ALREADY_EXPIRED: "The grant is already expired.",
+  INVALID_IDEMPOTENCY_KEY: "The idempotency key is invalid.",
+  IDEMPOTENCY_KEY_MISMATCH: "The idempotency key does not match the request.",
+  INVALID_OBJECT_REFERENCE: "The object reference is invalid.",
+  INVALID_FILE_NAME: "The file name is invalid.",
+  INVALID_FILE_SIZE: "The file size is invalid.",
+  GET_METHOD_REQUIRED: "The grant must allow GET.",
+  UNSUPPORTED_METHOD: "The grant includes an unsupported method.",
+};
+
 async function expectHttpRejected(uuid: string, rawBody: string, headerIdem: string, code: string): Promise<void> {
-  const req = await signBackend("/_internal/v1/grants", "POST", headerIdem, rawBody);
+  const req = await signBackend("/_internal/v1/grants/ensure", "POST", headerIdem, rawBody);
   const res = await SELF.fetch(req);
   const text = await res.text().catch(() => "");
-  expect(res.status).toBe(400);
-  expect(JSON.parse(text) as { error: string }).toEqual({ success: false, error: code });
+  expect(res.status).toBe(code === "IDEMPOTENCY_KEY_MISMATCH" ? 409 : 400);
+  const body = JSON.parse(text) as {
+    error: { code: string; message: string; requestId: string; retryable: boolean };
+  };
+  expect(Object.keys(body)).toEqual(["error"]);
+  expect(Object.keys(body.error).sort()).toEqual(["code", "message", "requestId", "retryable"]);
+  expect(body.error.code).toBe(code);
+  expect(body.error.message).toBe(INTERNAL_ERROR_MESSAGES[code]);
+  expect(body.error.retryable).toBe(false);
+  expect(body.error.requestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
   const followUp = await SELF.fetch(await signedGetUrl(uuid, nextGroupId()));
   const followText = await followUp.text().catch(() => "");
   expect(followUp.status).toBe(404);
@@ -264,7 +290,7 @@ describe("Slice 84 HTTP edge rejects (validate.ts / handleGrantPost), zero store
     await expectHttpRejected(uuid, raw, uuid, "INVALID_IDEMPOTENCY_KEY");
   });
 
-  it("[EDGE-REJECT] header/body idempotency-key mismatch -> 400 IDEMPOTENCY_KEY_MISMATCH + follow-up GET 404", async () => {
+  it("[EDGE-REJECT] header/body idempotency-key mismatch -> 409 IDEMPOTENCY_KEY_MISMATCH + follow-up GET 404", async () => {
     const uuid = nextUuid();
     const other = nextUuid();
     const raw = JSON.stringify(grantBodyObject(uuid));

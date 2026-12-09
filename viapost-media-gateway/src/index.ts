@@ -5,7 +5,7 @@
  * Public delivery resolves the grant from GrantGroupDO and proxies to Reader.
  */
 import { tracing } from "cloudflare:workers";
-import { activeDeliveryVersion, allowedHostnames, authClockSkewSeconds, maxGrantTtlSeconds, publicHostname, revocationGraceMs, revocationPollBytes, revocationPollMs, type GatewayEnv } from "./config";
+import { activeDeliveryVersion, allowedHostnames, allowLoopbackDev, authClockSkewSeconds, isLoopbackHost, maxGrantTtlSeconds, publicHostname, revocationGraceMs, revocationPollBytes, revocationPollMs, type GatewayEnv } from "./config";
 import { ConfigError, admissionInputsFromEnv, debugGrantRenewalLogFromEnv, type AdmissionInputs } from "./config/settings-catalog";
 import { logEvent, logError } from "./observability/logger";
 import { emitGrantRenewalDebugLog } from "./observability/grant-debug-log";
@@ -17,7 +17,7 @@ import { grantLookupFingerprint } from "./crypto/fingerprint";
 import { issueGrant } from "./services/grant-service";
 import { syncPolicy } from "./services/policy-service";
 import { proxyToReader, readMode, browserCacheHeaders, FORWARDED_HEADERS } from "./services/reader-service";
-import { applyCors, isRecord, json, jsonError, methodNotAllowed, noStoreHeaders, preflight } from "./http";
+import { applyCors, internalMethodNotAllowed, isRecord, json, jsonError, jsonInternalError, methodNotAllowed, noStoreHeaders, preflight } from "./http";
 import { MAX_BODY_BYTES, validateDeletionBody, validateGrantBody } from "./validate";
 import { beginDeletionFlow, drainStatusFlow, finalizeDeletionFlow } from "./services/deletion-service";
 import {
@@ -199,32 +199,32 @@ async function handleFetch(request: Request, env: GatewayEnv, ctx: ExecutionCont
       // settlement of intents it does not own. In tests the route is
       // exercised exclusively via `scheduled` or a signed fetch.
       if (url.pathname === "/_internal/v1/settle-drain") {
-        if (request.method !== "POST") return methodNotAllowed(["POST"]);
-        const auth = await authenticate(request, env);
+        if (request.method !== "POST") return internalMethodNotAllowed(["POST"], requestId);
+        const auth = await authenticate(request, env, requestId);
         if (!auth.ok) return auth.response;
         const drained = await drainPendingIntents(env);
         return json(200, { success: true, ...drained });
       }
-      if (url.pathname === "/_internal/v1/grants") {
-        if (request.method !== "POST") return methodNotAllowed(["POST"]);
-        return await handleGrantPost(request, env);
+      if (url.pathname === "/_internal/v1/grants/ensure") {
+        if (request.method !== "POST") return internalMethodNotAllowed(["POST"], requestId);
+        return await handleGrantPost(request, env, requestId);
       }
       if (url.pathname === "/_internal/v1/deletions/begin") {
-        if (request.method !== "POST") return methodNotAllowed(["POST"]);
-        return await handleDeletionPost(request, env, "begin");
+        if (request.method !== "POST") return internalMethodNotAllowed(["POST"], requestId);
+        return await handleDeletionPost(request, env, "begin", requestId);
       }
       if (url.pathname === "/_internal/v1/deletions/drain-status") {
-        if (request.method !== "POST") return methodNotAllowed(["POST"]);
-        return await handleDeletionPost(request, env, "drain");
+        if (request.method !== "POST") return internalMethodNotAllowed(["POST"], requestId);
+        return await handleDeletionPost(request, env, "drain", requestId);
       }
       if (url.pathname === "/_internal/v1/deletions/finalize") {
-        if (request.method !== "POST") return methodNotAllowed(["POST"]);
-        return await handleDeletionPost(request, env, "finalize");
+        if (request.method !== "POST") return internalMethodNotAllowed(["POST"], requestId);
+        return await handleDeletionPost(request, env, "finalize", requestId);
       }
       const policyMatch = url.pathname.match(/^\/_internal\/v1\/tenants\/([^/]+)\/media-policy$/);
       if (policyMatch) {
-        if (request.method !== "PUT") return methodNotAllowed(["PUT"]);
-        return await handlePolicyPut(request, env, decodeURIComponent(policyMatch[1]));
+        if (request.method !== "PUT") return internalMethodNotAllowed(["PUT"], requestId);
+        return await handlePolicyPut(request, env, decodeURIComponent(policyMatch[1]), requestId);
       }
       // Public delivery: /{token}/{filename}
       if (!url.pathname.startsWith("/_internal")) {
@@ -232,31 +232,31 @@ async function handleFetch(request: Request, env: GatewayEnv, ctx: ExecutionCont
         if (request.method === "GET" || request.method === "HEAD") return await handlePublic(request, env, ctx, requestId);
         return methodNotAllowed(["GET", "HEAD"]);
       }
-      return jsonError(404, "NOT_FOUND");
+      return jsonInternalError(404, "NOT_FOUND", requestId);
     } catch (error) {
       logError({ event: "media.gateway.unhandled_error", requestId, error, errorCode: "INTERNAL_ERROR" });
-      return jsonError(500, "INTERNAL_ERROR");
+      return jsonInternalError(500, "INTERNAL_ERROR", requestId);
     }
   }
 
 /// GrantPost pre-observability instrumented entry
-async function handleGrantPost(request: Request, env: GatewayEnv): Promise<Response> {
+async function handleGrantPost(request: Request, env: GatewayEnv, requestId: string): Promise<Response> {
   const startedAt = Date.now();
-  const auth = await tracing.enterSpan(SPAN_NAMES.GRANT_AUTHENTICATE, async () => authenticate(request, env));
+  const auth = await tracing.enterSpan(SPAN_NAMES.GRANT_AUTHENTICATE, async () => authenticate(request, env, requestId));
   if (!auth.ok) {
     logEvent("warn", { event: "media.grant.auth_failed", status: auth.response.status, outcome: "GRANT_AUTH_FAILED", durationMs: Date.now() - startedAt });
     return auth.response;
   }
-  const body = await readJson(request, auth.rawBody);
+  const body = await readJson(request, auth.rawBody, requestId);
   if (!body.ok) return body.response;
   const validated = validateGrantBody(body.value, auth.idempotencyKey);
-  if (!validated.ok) return jsonError(400, validated.code);
+  if (!validated.ok) return jsonInternalError(validated.code === "IDEMPOTENCY_KEY_MISMATCH" ? 409 : 400, validated.code, requestId);
   const grant = validated.grant;
 
   const nowSeconds = Math.floor(Date.now() / 1000);
   const expSeconds = Math.floor(Date.parse(grant.expiresAt) / 1000);
-  if (expSeconds <= nowSeconds) return jsonError(400, "GRANT_ALREADY_EXPIRED");
-  if (expSeconds > nowSeconds + maxGrantTtlSeconds(env)) return jsonError(400, "GRANT_TTL_TOO_LONG");
+  if (expSeconds <= nowSeconds) return jsonInternalError(400, "GRANT_ALREADY_EXPIRED", requestId);
+  if (expSeconds > nowSeconds + maxGrantTtlSeconds(env)) return jsonInternalError(400, "GRANT_TTL_TOO_LONG", requestId);
 
   // Slice 34 (P0-19-R05): derive the DEBUG_GRANT_RENEWAL_LOG toggle from
   // the canonical full-catalog parse BEFORE any issuance side effect.
@@ -282,7 +282,7 @@ async function handleGrantPost(request: Request, env: GatewayEnv): Promise<Respo
       tenantRef: grant.tenantId || undefined,
       error,
     });
-    return jsonError(503, "CONFIG_ERROR");
+    return jsonInternalError(503, "CONFIG_ERROR", requestId);
   }
 
   const result = await tracing.enterSpan(SPAN_NAMES.GRANT_ISSUE, async (span) => {
@@ -292,7 +292,7 @@ async function handleGrantPost(request: Request, env: GatewayEnv): Promise<Respo
   });
   if (result.status === "CONFLICT") {
     logEvent("warn", { event: "media.grant.conflict", status: 409, outcome: "IDEMPOTENCY_KEY_MISMATCH", durationMs: Date.now() - startedAt });
-    return jsonError(409, result.error ?? "IDEMPOTENCY_KEY_MISMATCH");
+    return jsonInternalError(409, result.error ?? "IDEMPOTENCY_KEY_MISMATCH", requestId);
   }
   logEvent("info", {
     event: "media.grant.issued",
@@ -337,7 +337,7 @@ async function handleGrantPost(request: Request, env: GatewayEnv): Promise<Respo
  * with allowlisted fields only (event/status/outcome/errorCode/durationMs
  * per logger.ts) — no ids, bodies, or raw input.
  */
-async function handleDeletionPost(request: Request, env: GatewayEnv, op: DeletionOp): Promise<Response> {
+async function handleDeletionPost(request: Request, env: GatewayEnv, op: DeletionOp, requestId: string): Promise<Response> {
   const startedAt = Date.now();
   const respond = (status: number, outcome: string, response: Response): Response => {
     const level: "info" | "warn" | "error" = status < 400 ? "info" : status < 500 ? "warn" : "error";
@@ -361,15 +361,15 @@ async function handleDeletionPost(request: Request, env: GatewayEnv, op: Deletio
     }
     return response;
   };
-  const auth = await authenticate(request, env);
+  const auth = await authenticate(request, env, requestId);
   if (!auth.ok) return respond(auth.response.status, "DELETION_AUTH_FAILED", auth.response);
-  const body = await readJson(request, auth.rawBody);
+  const body = await readJson(request, auth.rawBody, requestId);
   if (!body.ok) return respond(body.response.status, "INVALID_JSON", body.response);
   const validated = validateDeletionBody(body.value, op);
-  if (!validated.ok) return respond(400, validated.code, jsonError(400, validated.code));
+  if (!validated.ok) return respond(400, validated.code, jsonInternalError(400, validated.code, requestId));
   const { mediaId, deletionId } = validated.deletion;
   if (auth.idempotencyKey !== `${mediaId}:${deletionId}:${op}`) {
-    return respond(400, "IDEMPOTENCY_KEY_MISMATCH", jsonError(400, "IDEMPOTENCY_KEY_MISMATCH"));
+    return respond(409, "IDEMPOTENCY_KEY_MISMATCH", jsonInternalError(409, "IDEMPOTENCY_KEY_MISMATCH", requestId));
   }
   try {
     if (op === "begin") {
@@ -386,9 +386,9 @@ async function handleDeletionPost(request: Request, env: GatewayEnv, op: Deletio
         );
       }
       if (result.kind === "MISMATCH") {
-        return respond(409, "DELETION_FENCE_MISMATCH", jsonError(409, "DELETION_FENCE_MISMATCH"));
+        return respond(409, "DELETION_FENCE_MISMATCH", jsonInternalError(409, "DELETION_FENCE_MISMATCH", requestId));
       }
-      return respond(503, "DELETION_FANOUT_FAILED", jsonError(503, "DELETION_FANOUT_FAILED"));
+      return respond(503, "DELETION_FANOUT_FAILED", jsonInternalError(503, "DELETION_FANOUT_FAILED", requestId));
     }
     if (op === "drain") {
       const result = await drainStatusFlow(env, { mediaId, deletionId });
@@ -413,9 +413,9 @@ async function handleDeletionPost(request: Request, env: GatewayEnv, op: Deletio
         return respond(200, "DRAIN_PENDING", json(200, { success: true, state: "PENDING", fenceGeneration: result.fenceGeneration }));
       }
       if (result.kind === "NOT_FOUND") {
-        return respond(404, "NOT_FOUND", jsonError(404, "NOT_FOUND"));
+        return respond(404, "NOT_FOUND", jsonInternalError(404, "NOT_FOUND", requestId));
       }
-      return respond(409, "DELETION_FENCE_MISMATCH", jsonError(409, "DELETION_FENCE_MISMATCH"));
+      return respond(409, "DELETION_FENCE_MISMATCH", jsonInternalError(409, "DELETION_FENCE_MISMATCH", requestId));
     }
     const deletedAt = validated.deletion.deleteAttestation?.deletedAt as string;
     const result = await finalizeDeletionFlow(env, { mediaId, deletionId, deletedAt });
@@ -423,29 +423,29 @@ async function handleDeletionPost(request: Request, env: GatewayEnv, op: Deletio
       return respond(200, "FINALIZED", json(200, { success: true, state: "FINALIZED", deletionId }));
     }
     if (result.status === "MISMATCH") {
-      return respond(409, "DELETION_FENCE_MISMATCH", jsonError(409, "DELETION_FENCE_MISMATCH"));
+      return respond(409, "DELETION_FENCE_MISMATCH", jsonInternalError(409, "DELETION_FENCE_MISMATCH", requestId));
     }
     if (result.status === "NOT_DRAINED") {
-      return respond(409, "DELETION_NOT_DRAINED", jsonError(409, "DELETION_NOT_DRAINED"));
+      return respond(409, "DELETION_NOT_DRAINED", jsonInternalError(409, "DELETION_NOT_DRAINED", requestId));
     }
     if (result.status === "NOT_FOUND") {
-      return respond(404, "NOT_FOUND", jsonError(404, "NOT_FOUND"));
+      return respond(404, "NOT_FOUND", jsonInternalError(404, "NOT_FOUND", requestId));
     }
-    return respond(400, "INVALID_DELETE_ATTESTATION", jsonError(400, "INVALID_DELETE_ATTESTATION"));
+    return respond(400, "INVALID_DELETE_ATTESTATION", jsonInternalError(400, "INVALID_DELETE_ATTESTATION", requestId));
   } catch {
-    return respond(503, "DELETION_FANOUT_FAILED", jsonError(503, "DELETION_FANOUT_FAILED"));
+    return respond(503, "DELETION_FANOUT_FAILED", jsonInternalError(503, "DELETION_FANOUT_FAILED", requestId));
   }
 }
 
-async function handlePolicyPut(request: Request, env: GatewayEnv, tenantId: string): Promise<Response> {
-  const auth = await authenticate(request, env);
+async function handlePolicyPut(request: Request, env: GatewayEnv, tenantId: string, requestId: string): Promise<Response> {
+  const auth = await authenticate(request, env, requestId);
   if (!auth.ok) return auth.response;
-  const body = await readJson(request, auth.rawBody);
+  const body = await readJson(request, auth.rawBody, requestId);
   if (!body.ok) return body.response;
   const value = body.value;
-  if (!isRecord(value) || !isRecord(value.effectivePolicy)) return jsonError(400, "INVALID_POLICY");
+  if (!isRecord(value) || !isRecord(value.effectivePolicy)) return jsonInternalError(400, "INVALID_POLICY", requestId);
   if (!Number.isSafeInteger(value.platformPolicyRevision) || !Number.isSafeInteger(value.tenantPolicyVersion)) {
-    return jsonError(400, "INVALID_POLICY_REVISION");
+    return jsonInternalError(400, "INVALID_POLICY_REVISION", requestId);
   }
   const { decision } = await tracing.enterSpan(SPAN_NAMES.POLICY_SYNC, async (span) => {
     span.setAttribute("media.tenant_ref_present", true);
@@ -469,8 +469,9 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
   return tracing.enterSpan(SPAN_NAMES.GRANT_AUTHENTICATE, async (span) => {
     const url = new URL(request.url);
     const host = url.hostname.toLowerCase();
-    if (!allowedHostnames(env).has(host)) return jsonError(404, "NOT_FOUND");
-    if (url.protocol !== "https:") return jsonError(400, "INVALID_PROTOCOL");
+    const loopbackAdmitted = allowLoopbackDev(env) && isLoopbackHost(host);
+    if (!allowedHostnames(env).has(host) && !loopbackAdmitted) return jsonError(404, "NOT_FOUND");
+    if (url.protocol !== "https:" && !(loopbackAdmitted && url.protocol === "http:")) return jsonError(400, "INVALID_PROTOCOL");
     if (url.searchParams.has("exp") && url.searchParams.has("sig")) {
       return jsonError(410, "LEGACY_URL_RETIRED");
     }
@@ -1301,21 +1302,22 @@ async function drainPendingIntents(env: GatewayEnv): Promise<{ delivered: number
 async function authenticate(
   request: Request,
   env: GatewayEnv,
+  requestId: string,
 ): Promise<
   | { ok: true; idempotencyKey: string; rawBody: string }
   | { ok: false; response: Response }
 > {
-  if (!["POST", "PUT"].includes(request.method)) return { ok: false, response: methodNotAllowed(["POST", "PUT"]) };
+  if (!["POST", "PUT"].includes(request.method)) return { ok: false, response: internalMethodNotAllowed(["POST", "PUT"], requestId) };
   const contentType = request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
-  if (contentType !== "application/json") return { ok: false, response: jsonError(415, "UNSUPPORTED_CONTENT_TYPE") };
+  if (contentType !== "application/json") return { ok: false, response: jsonInternalError(415, "UNSUPPORTED_CONTENT_TYPE", requestId) };
   const rawBody = await request.text();
-  if (new TextEncoder().encode(rawBody).byteLength > MAX_BODY_BYTES) return { ok: false, response: jsonError(413, "REQUEST_BODY_TOO_LARGE") };
+  if (new TextEncoder().encode(rawBody).byteLength > MAX_BODY_BYTES) return { ok: false, response: jsonInternalError(413, "REQUEST_BODY_TOO_LARGE", requestId) };
 
   const keyId = request.headers.get("X-Viapost-Key-Id");
   const timestamp = request.headers.get("X-Viapost-Timestamp");
   const signature = request.headers.get("X-Viapost-Signature");
   const idempotencyKey = request.headers.get("Idempotency-Key");
-  if (!keyId || !timestamp || !signature || !idempotencyKey) return { ok: false, response: jsonError(401, "MISSING_AUTHENTICATION_HEADERS") };
+  if (!keyId || !timestamp || !signature || !idempotencyKey) return { ok: false, response: jsonInternalError(401, "MISSING_AUTHENTICATION_HEADERS", requestId) };
 
   const secret = backendKeyring(env).get(keyId);
   if (!secret) {
@@ -1337,12 +1339,12 @@ async function authenticate(
         status: 401,
       });
     }
-    return { ok: false, response: jsonError(401, "INVALID_KEY_ID") };
+    return { ok: false, response: jsonInternalError(401, "INVALID_KEY_ID", requestId) };
   }
-  if (!/^\d+$/.test(timestamp)) return { ok: false, response: jsonError(401, "INVALID_TIMESTAMP") };
+  if (!/^\d+$/.test(timestamp)) return { ok: false, response: jsonInternalError(401, "INVALID_TIMESTAMP", requestId) };
   const nowSeconds = Math.floor(Date.now() / 1000);
   if (Math.abs(nowSeconds - Number(timestamp)) > authClockSkewSeconds(env)) {
-    return { ok: false, response: jsonError(401, "REQUEST_TIMESTAMP_EXPIRED") };
+    return { ok: false, response: jsonInternalError(401, "REQUEST_TIMESTAMP_EXPIRED", requestId) };
   }
   const ok = await verifyBackendSignature({
     secret,
@@ -1354,14 +1356,14 @@ async function authenticate(
     rawBody,
     signature,
   });
-  if (!ok) return { ok: false, response: jsonError(401, "INVALID_SIGNATURE") };
+  if (!ok) return { ok: false, response: jsonInternalError(401, "INVALID_SIGNATURE", requestId) };
   return { ok: true, idempotencyKey, rawBody };
 }
 
-async function readJson(request: Request, rawBody: string): Promise<{ ok: true; value: unknown } | { ok: false; response: Response }> {
+async function readJson(request: Request, rawBody: string, requestId: string): Promise<{ ok: true; value: unknown } | { ok: false; response: Response }> {
   try {
     return { ok: true, value: JSON.parse(rawBody) };
   } catch {
-    return { ok: false, response: jsonError(400, "INVALID_JSON") };
+    return { ok: false, response: jsonInternalError(400, "INVALID_JSON", requestId) };
   }
 }

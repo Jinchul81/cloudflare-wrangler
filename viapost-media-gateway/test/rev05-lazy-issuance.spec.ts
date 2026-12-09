@@ -5,7 +5,7 @@
 //   access types, and no NOT_YET_ISSUED state value. Issuance order, stable
 //   Grant-ID derivation/reuse, and the media row live in the Backend
 //   (ensureDashboard/ensureProvider -> issueGrantUrlOnce, one accessMode per
-//   Gateway POST /_internal/v1/grants). GrantGroupDO.createGrant is the
+//   Gateway POST /_internal/v1/grants/ensure). GrantGroupDO.createGrant is the
 //   storage surface the Gateway's issueGrant (src/services/grant-service.ts)
 //   writes through: keyed by grantFingerprint, same-fingerprint+same-
 //   requestFingerprint duplicates answer EXISTS, never a second record.

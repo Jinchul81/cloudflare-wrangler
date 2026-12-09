@@ -368,7 +368,7 @@ function grantBody(uuid: string): string {
 }
 
 async function issueUrl(uuid: string): Promise<string> {
-  const res = await SELF.fetch(await sign("/_internal/v1/grants", "POST", uuid, grantBody(uuid)));
+  const res = await SELF.fetch(await sign("/_internal/v1/grants/ensure", "POST", uuid, grantBody(uuid)));
   expect(res.status).toBe(200);
   return ((await res.json()) as { url: string }).url;
 }

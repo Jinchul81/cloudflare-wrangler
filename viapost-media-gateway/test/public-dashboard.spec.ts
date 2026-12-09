@@ -58,7 +58,7 @@ function grantBody(overrides: Record<string, unknown> = {}): string {
 
 async function issueUrl(overrides: Record<string, unknown> = {}): Promise<string> {
   const uuid = (overrides.uuid as string | undefined) ?? UUID;
-  const req = await sign("/_internal/v1/grants", "POST", uuid, grantBody(overrides));
+  const req = await sign("/_internal/v1/grants/ensure", "POST", uuid, grantBody(overrides));
   const res = await SELF.fetch(req);
   expect(res.status).toBe(200);
   const body = (await res.json()) as { url: string };

@@ -136,7 +136,7 @@ function grantBody(overrides: Record<string, unknown> = {}): string {
 }
 
 async function issueUrl(id: string, overrides: Record<string, unknown> = {}): Promise<string> {
-  const req = await sign("/_internal/v1/grants", "POST", id, grantBody({ uuid: id, idempotencyKey: id, ...overrides }));
+  const req = await sign("/_internal/v1/grants/ensure", "POST", id, grantBody({ uuid: id, idempotencyKey: id, ...overrides }));
   const res = await SELF.fetch(req);
   expect(res.status).toBe(200);
   return ((await res.json()) as { url: string }).url;
@@ -204,7 +204,7 @@ describe("Slice 117 exact payloads — grant.issued / grant.conflict / grant.aut
     const cap = captureAll();
     let res: Response;
     try {
-      res = await SELF.fetch(await sign("/_internal/v1/grants", "POST", id, grantBody({ uuid: id, idempotencyKey: id })));
+      res = await SELF.fetch(await sign("/_internal/v1/grants/ensure", "POST", id, grantBody({ uuid: id, idempotencyKey: id })));
       await res.arrayBuffer().catch(() => undefined);
     } finally {
       cap.stop();
@@ -227,7 +227,7 @@ describe("Slice 117 exact payloads — grant.issued / grant.conflict / grant.aut
     const cap = captureAll();
     let res: Response;
     try {
-      res = await SELF.fetch(await sign("/_internal/v1/grants", "POST", id, grantBody({ uuid: id, idempotencyKey: id, r2ObjectKey: "user/t/other-s117.mp4" })));
+      res = await SELF.fetch(await sign("/_internal/v1/grants/ensure", "POST", id, grantBody({ uuid: id, idempotencyKey: id, r2ObjectKey: "user/t/other-s117.mp4" })));
       await res.arrayBuffer().catch(() => undefined);
     } finally {
       cap.stop();
@@ -245,7 +245,7 @@ describe("Slice 117 exact payloads — grant.issued / grant.conflict / grant.aut
     const cap = captureAll();
     let res: Response;
     try {
-      res = await SELF.fetch(await sign("/_internal/v1/grants", "POST", id, grantBody({ uuid: id, idempotencyKey: id }), WRONG_SECRET));
+      res = await SELF.fetch(await sign("/_internal/v1/grants/ensure", "POST", id, grantBody({ uuid: id, idempotencyKey: id }), WRONG_SECRET));
       await res.arrayBuffer().catch(() => undefined);
     } finally {
       cap.stop();
@@ -310,7 +310,7 @@ describe("Slice 117 exact payloads — config.error (both emit sites)", () => {
     let res: Response;
     try {
       delete envRecord.OPS_LOG_RETENTION_DAYS;
-      res = await SELF.fetch(await sign("/_internal/v1/grants", "POST", id, grantBody({ uuid: id, idempotencyKey: id })));
+      res = await SELF.fetch(await sign("/_internal/v1/grants/ensure", "POST", id, grantBody({ uuid: id, idempotencyKey: id })));
       await res.arrayBuffer().catch(() => undefined);
     } finally {
       cap.stop();

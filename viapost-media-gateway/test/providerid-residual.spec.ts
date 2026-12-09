@@ -321,7 +321,7 @@ describe("Slice 167 providerId residual — unreachable sites (characterization)
     const ts = String(Math.floor(Date.now() / 1000));
     const sha = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rawBody));
     const hex = Array.from(new Uint8Array(sha)).map((b) => b.toString(16).padStart(2, "0")).join("");
-    const canonical = ["viapost-media-gateway-request-v1", KEY_ID, ts, "POST", "/_internal/v1/grants", uuid, hex].join("\n");
+    const canonical = ["viapost-media-gateway-request-v1", KEY_ID, ts, "POST", "/_internal/v1/grants/ensure", uuid, hex].join("\n");
     const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(BACKEND_SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
     const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(canonical));
     const sigHex = Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -329,7 +329,7 @@ describe("Slice 167 providerId residual — unreachable sites (characterization)
     let res: Response;
     let text = "";
     try {
-      res = await SELF.fetch(new Request("https://media.viapost.net/_internal/v1/grants", {
+      res = await SELF.fetch(new Request("https://media.viapost.net/_internal/v1/grants/ensure", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -345,7 +345,16 @@ describe("Slice 167 providerId residual — unreachable sites (characterization)
       cap.stop();
     }
     expect(res!.status).toBe(400);
-    expect(JSON.parse(text) as { error: string }).toEqual({ success: false, error: "INVALID_GRANT" });
+    // Slice 308 (Slice 292 T2): internal grant errors are enveloped §2.2/§2.3.
+    const parsed = JSON.parse(text) as {
+      error: { code: string; message: string; requestId: string; retryable: boolean };
+    };
+    expect(Object.keys(parsed)).toEqual(["error"]);
+    expect(Object.keys(parsed.error).sort()).toEqual(["code", "message", "requestId", "retryable"]);
+    expect(parsed.error.code).toBe("INVALID_GRANT");
+    expect(parsed.error.message).toBe("The grant request is invalid.");
+    expect(parsed.error.retryable).toBe(false);
+    expect(parsed.error.requestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
     expect(byEvent(cap.payloads, "media.grant.issued")).toHaveLength(0);
     expect(byEvent(cap.payloads, "media.config.error")).toHaveLength(0);
     for (const p of cap.payloads) expect(JSON.stringify(p)).not.toContain('"providerId":""');

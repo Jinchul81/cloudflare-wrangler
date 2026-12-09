@@ -52,19 +52,19 @@ function grantBody(overrides: Record<string, unknown> = {}): string {
 
 describe("grant issuance (DO-backed)", () => {
   it("401 without signature header", async () => {
-    const res = await SELF.fetch("https://media.viapost.net/_internal/v1/grants", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const res = await SELF.fetch("https://media.viapost.net/_internal/v1/grants/ensure", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
     expect(res.status).toBe(401);
   });
 
   it("issues a grant, retry returns the identical URL (criterion 1)", async () => {
     const raw = grantBody();
-    const req1 = await sign("/_internal/v1/grants", "POST", UUID, raw);
+    const req1 = await sign("/_internal/v1/grants/ensure", "POST", UUID, raw);
     const res1 = await SELF.fetch(req1);
     expect(res1.status).toBe(200);
     const b1 = (await res1.json()) as { url: string; shardId: number; groupId: number };
     expect(b1.url).toContain("media.viapost.net");
 
-    const req2 = await sign("/_internal/v1/grants", "POST", UUID, raw);
+    const req2 = await sign("/_internal/v1/grants/ensure", "POST", UUID, raw);
     const res2 = await SELF.fetch(req2);
     expect(res2.status).toBe(200);
     const b2 = (await res2.json()) as { url: string };
@@ -73,15 +73,29 @@ describe("grant issuance (DO-backed)", () => {
 
   it("same UUID with a different object key → 409 (criterion 4)", async () => {
     const raw = grantBody({ r2ObjectKey: "user/t/other.mp4" });
-    const req = await sign("/_internal/v1/grants", "POST", UUID, raw);
+    const req = await sign("/_internal/v1/grants/ensure", "POST", UUID, raw);
     const res = await SELF.fetch(req);
     expect(res.status).toBe(409);
   });
 
   it("bad signature → 401", async () => {
-    const req = await sign("/_internal/v1/grants", "POST", UUID, grantBody());
+    const req = await sign("/_internal/v1/grants/ensure", "POST", UUID, grantBody());
     req.headers.set("X-Viapost-Signature", "0".repeat(64));
     const res = await SELF.fetch(req);
     expect(res.status).toBe(401);
+  });
+
+  // Slice 305 T4: old path retired — signed POST to /_internal/v1/grants
+  // must fall through the internal dispatcher to the current internal
+  // 404 idiom (index.ts jsonError(404, "NOT_FOUND")). Accept the
+  // enveloped shape {error:{code}} if Slice 304 has landed it; the
+  // status+code pin is identical either way.
+  it("old grants path → 404 NOT_FOUND (Slice 305 T4 rename)", async () => {
+    const req = await sign("/_internal/v1/grants", "POST", UUID, grantBody());
+    const res = await SELF.fetch(req);
+    expect(res.status).toBe(404);
+    const body = (await res.json()) as { success?: unknown; error?: unknown };
+    const code = typeof body.error === "string" ? body.error : (body.error as { code?: unknown } | null)?.code;
+    expect(code).toBe("NOT_FOUND");
   });
 });

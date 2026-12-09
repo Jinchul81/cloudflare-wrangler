@@ -148,7 +148,7 @@ async function issueGrant(uuid: string, mediaFileId: string, fileSizeBytes: stri
     tenantPolicyVersion: 1,
     effectivePolicy: { providerGrantTtlSeconds: 7200 },
   });
-  const res = await SELF.fetch(await sign("/_internal/v1/grants", "POST", uuid, rawBody));
+  const res = await SELF.fetch(await sign("/_internal/v1/grants/ensure", "POST", uuid, rawBody));
   expect(res.status).toBe(200);
   return (await res.json()) as Issued;
 }

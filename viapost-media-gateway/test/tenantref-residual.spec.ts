@@ -94,11 +94,11 @@ async function signGrantPost(uuid: string, rawBody: string): Promise<Request> {
   const ts = String(Math.floor(Date.now() / 1000));
   const sha = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rawBody));
   const hex = Array.from(new Uint8Array(sha)).map((b) => b.toString(16).padStart(2, "0")).join("");
-  const canonical = ["viapost-media-gateway-request-v1", KEY_ID, ts, "POST", "/_internal/v1/grants", uuid, hex].join("\n");
+  const canonical = ["viapost-media-gateway-request-v1", KEY_ID, ts, "POST", "/_internal/v1/grants/ensure", uuid, hex].join("\n");
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(BACKEND_SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(canonical));
   const sigHex = Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, "0")).join("");
-  return new Request("https://media.viapost.net/_internal/v1/grants", {
+  return new Request("https://media.viapost.net/_internal/v1/grants/ensure", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -130,6 +130,19 @@ function grantBodyWithTenant(uuid: string, tenantId: string): string {
   });
 }
 
+// Slice 308 (Slice 292 T2): internal-plane errors are enveloped per
+// plan §2.2/§2.3. Mirrors the auth-freshness reference idiom, for
+// already-parsed internal bodies.
+function expectInternalEnvelope(body: Record<string, unknown>, code: string, message: string, retryable: boolean): void {
+  expect(Object.keys(body)).toEqual(["error"]);
+  const error = body.error as { code: string; message: string; requestId: string; retryable: boolean };
+  expect(Object.keys(error).sort()).toEqual(["code", "message", "requestId", "retryable"]);
+  expect(error.code).toBe(code);
+  expect(error.message).toBe(message);
+  expect(error.retryable).toBe(retryable);
+  expect(error.requestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+}
+
 describe("Slice 165 residual — issue-path sites unreachable with tenantId=''", () => {
   it("signed POST tenantId='' -> 400 INVALID_GRANT + zero config.error/issued/debug_renewal events (:252/:273/:284 gate)", async () => {
     const uuid = crypto.randomUUID();
@@ -143,7 +156,7 @@ describe("Slice 165 residual — issue-path sites unreachable with tenantId=''",
       cap.stop();
     }
     expect(res!.status).toBe(400);
-    expect(JSON.parse(text) as { error: string }).toEqual({ success: false, error: "INVALID_GRANT" });
+    expectInternalEnvelope(JSON.parse(text) as Record<string, unknown>, "INVALID_GRANT", "The grant request is invalid.", false);
     expect(byEvent(cap.payloads, "media.config.error")).toHaveLength(0);
     expect(byEvent(cap.payloads, "media.grant.issued")).toHaveLength(0);
     expect(byEvent(cap.payloads, "media.grant.debug_renewal")).toHaveLength(0);
@@ -169,7 +182,7 @@ describe("Slice 165 residual — policy param unreachable with tenantId=''", () 
       cap.stop();
     }
     expect(res!.status).toBe(404);
-    expect(JSON.parse(text) as { error: string }).toEqual({ success: false, error: "NOT_FOUND" });
+    expectInternalEnvelope(JSON.parse(text) as Record<string, unknown>, "NOT_FOUND", "The requested resource was not found.", false);
     expect(byEvent(cap.payloads, "media.policy.synced")).toHaveLength(0);
     expectNoEmptyTenantRef(cap.payloads);
   });

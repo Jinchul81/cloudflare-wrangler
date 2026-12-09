@@ -73,8 +73,23 @@ function grantRawBody(uuid: string, mediaFileId: string, overrides: Record<strin
 
 async function postGrant(uuid: string, mediaFileId: string, overrides: Record<string, unknown> = {}): Promise<{ status: number; body: Record<string, unknown> }> {
   const rawBody = grantRawBody(uuid, mediaFileId, overrides);
-  const res = await SELF.fetch(await sign("/_internal/v1/grants", "POST", uuid, rawBody));
+  const res = await SELF.fetch(await sign("/_internal/v1/grants/ensure", "POST", uuid, rawBody));
   return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+}
+
+// Slice 308 (Slice 292 T2): internal-plane errors are enveloped per
+// plan §2.2/§2.3. Mirrors the auth-freshness reference idiom, for
+// already-parsed internal bodies. Public-plane GET errors keep the
+// legacy `{success:false,error:"<CODE>"}` shape and are NOT asserted
+// through this helper.
+function expectInternalEnvelope(body: Record<string, unknown>, code: string, message: string, retryable: boolean): void {
+  expect(Object.keys(body)).toEqual(["error"]);
+  const error = body.error as { code: string; message: string; requestId: string; retryable: boolean };
+  expect(Object.keys(error).sort()).toEqual(["code", "message", "requestId", "retryable"]);
+  expect(error.code).toBe(code);
+  expect(error.message).toBe(message);
+  expect(error.retryable).toBe(retryable);
+  expect(error.requestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 }
 
 async function issueOk(uuid: string, mediaFileId: string, overrides: Record<string, unknown> = {}): Promise<Issued> {
@@ -284,7 +299,7 @@ describe("Slice 259 W3 tombstone checks (Task 6)", () => {
 
     const ensured = await postGrant("25925925-9259-4259-8259-259259259253", media);
     expect(ensured.status).toBe(409);
-    expect(ensured.body.error).toBe("MEDIA_DELETION_FENCED");
+    expectInternalEnvelope(ensured.body, "MEDIA_DELETION_FENCED", "The media resource has been deleted.", false);
   }, 30_000);
 
   it("cell 3: stale-hint Ensure (new uuid, fenced media) -> 409 before claim/allocate/create: no idempotency row, allocator unchanged, no resolvable grant", async () => {
@@ -316,7 +331,7 @@ describe("Slice 259 W3 tombstone checks (Task 6)", () => {
 
     const ensured = await postGrant(staleUuid, media);
     expect(ensured.status).toBe(409);
-    expect(ensured.body.error).toBe("MEDIA_DELETION_FENCED");
+    expectInternalEnvelope(ensured.body, "MEDIA_DELETION_FENCED", "The media resource has been deleted.", false);
     expect(ensured.body.url).toBeUndefined();
 
     const after = await allocator.getDebugState();
@@ -338,7 +353,7 @@ describe("Slice 259 W3 tombstone checks (Task 6)", () => {
     // Same uuid again: still 409 fenced, never a COMPLETED replay.
     const again = await postGrant(staleUuid, media);
     expect(again.status).toBe(409);
-    expect(again.body.error).toBe("MEDIA_DELETION_FENCED");
+    expectInternalEnvelope(again.body, "MEDIA_DELETION_FENCED", "The media resource has been deleted.", false);
   }, 30_000);
 
   it("cell 4: completed-replay Ensure re-validated post-Begin -> 409 MEDIA_DELETION_FENCED instead of the URL", async () => {
@@ -357,7 +372,7 @@ describe("Slice 259 W3 tombstone checks (Task 6)", () => {
 
     const replay = await postGrant(uuid, media);
     expect(replay.status).toBe(409);
-    expect(replay.body.error).toBe("MEDIA_DELETION_FENCED");
+    expectInternalEnvelope(replay.body, "MEDIA_DELETION_FENCED", "The media resource has been deleted.", false);
     expect(replay.body.url).toBeUndefined();
   }, 30_000);
 
@@ -377,7 +392,7 @@ describe("Slice 259 W3 tombstone checks (Task 6)", () => {
 
     const stale = await postGrant("25925925-9259-4259-8259-259259259258", media);
     expect(stale.status).toBe(409);
-    expect(stale.body.error).toBe("MEDIA_DELETION_FENCED");
+    expectInternalEnvelope(stale.body, "MEDIA_DELETION_FENCED", "The media resource has been deleted.", false);
 
     const spy = installReaderSpy();
     try {

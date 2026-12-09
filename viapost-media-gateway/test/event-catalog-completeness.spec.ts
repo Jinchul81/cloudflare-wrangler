@@ -310,7 +310,7 @@ function grantBody(overrides: Record<string, unknown> = {}): string {
 }
 
 async function issueUrl(uuid: string, overrides: Record<string, unknown> = {}): Promise<string> {
-  const req = await sign("/_internal/v1/grants", "POST", uuid, grantBody({ uuid, idempotencyKey: uuid, ...overrides }));
+  const req = await sign("/_internal/v1/grants/ensure", "POST", uuid, grantBody({ uuid, idempotencyKey: uuid, ...overrides }));
   const res = await SELF.fetch(req);
   expect(res.status).toBe(200);
   return ((await res.json()) as { url: string }).url;
@@ -331,7 +331,7 @@ describe("Slice 82 gap pins — media.grant.issued", () => {
     const cap = captureAll();
     let res: Response;
     try {
-      const req = await sign("/_internal/v1/grants", "POST", uuid, grantBody({ uuid, idempotencyKey: uuid }));
+      const req = await sign("/_internal/v1/grants/ensure", "POST", uuid, grantBody({ uuid, idempotencyKey: uuid }));
       res = await SELF.fetch(req);
       await res.arrayBuffer().catch(() => undefined);
     } finally {
@@ -354,7 +354,7 @@ describe("Slice 82 gap pins — media.grant.issued", () => {
     const cap = captureAll();
     let res: Response;
     try {
-      const req = await sign("/_internal/v1/grants", "POST", uuid, grantBody({ uuid, idempotencyKey: uuid }), "wrong-secret-wrong-secret-wrong-00000");
+      const req = await sign("/_internal/v1/grants/ensure", "POST", uuid, grantBody({ uuid, idempotencyKey: uuid }), "wrong-secret-wrong-secret-wrong-00000");
       res = await SELF.fetch(req);
       await res.arrayBuffer().catch(() => undefined);
     } finally {
@@ -375,7 +375,7 @@ describe("Slice 82 gap pins — media.grant.conflict", () => {
     const capOk = captureAll();
     let okRes: Response;
     try {
-      const req = await sign("/_internal/v1/grants", "POST", uuid, grantBody({ uuid, idempotencyKey: uuid }));
+      const req = await sign("/_internal/v1/grants/ensure", "POST", uuid, grantBody({ uuid, idempotencyKey: uuid }));
       okRes = await SELF.fetch(req);
       await okRes.arrayBuffer().catch(() => undefined);
     } finally {
@@ -387,7 +387,7 @@ describe("Slice 82 gap pins — media.grant.conflict", () => {
     const cap = captureAll();
     let res: Response;
     try {
-      const req = await sign("/_internal/v1/grants", "POST", uuid, grantBody({ uuid, idempotencyKey: uuid, r2ObjectKey: "user/t/other-s82.mp4" }));
+      const req = await sign("/_internal/v1/grants/ensure", "POST", uuid, grantBody({ uuid, idempotencyKey: uuid, r2ObjectKey: "user/t/other-s82.mp4" }));
       res = await SELF.fetch(req);
       await res.arrayBuffer().catch(() => undefined);
     } finally {

@@ -114,6 +114,18 @@ async function signedRequest(opts: {
   };
 }
 
+// Slice 308 (Slice 292 T2): internal-plane 401s are enveloped per plan
+// §2.2/§2.3. Mirrors the auth-freshness reference idiom, for parsed bodies.
+function expectInvalidKeyIdEnvelope(body: unknown): void {
+  const parsed = body as { error: { code: string; message: string; requestId: string; retryable: boolean } };
+  expect(Object.keys(parsed)).toEqual(["error"]);
+  expect(Object.keys(parsed.error).sort()).toEqual(["code", "message", "requestId", "retryable"]);
+  expect(parsed.error.code).toBe("INVALID_KEY_ID");
+  expect(parsed.error.message).toBe("The signing key is not recognized.");
+  expect(parsed.error.retryable).toBe(false);
+  expect(parsed.error.requestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+}
+
 describe("backend revoked-key attempt observability (HTTP level, settle-drain)", () => {
   it("revoked key id (signed correctly + fresh) -> 401 INVALID_KEY_ID + exactly one media.security.revoked_key_attempted, no signature/secret/keyId in payload", async () => {
     envRecord.BACKEND_HMAC_REVOKED_KEY_IDS = REVOKED_KEY_ID;
@@ -128,10 +140,9 @@ describe("backend revoked-key attempt observability (HTTP level, settle-drain)",
       cap.stop();
       restoreRevokedEnv();
     }
-    const body = (await res.clone().json()) as { success?: boolean; error?: string };
+    const body: unknown = await res.clone().json();
     expect(res.status).toBe(401);
-    expect(body.success).toBe(false);
-    expect(body.error).toBe("INVALID_KEY_ID");
+    expectInvalidKeyIdEnvelope(body);
 
     const events = byEvent(cap.payloads, REVOKED_EVENT);
     expect(events).toHaveLength(1);
@@ -146,7 +157,7 @@ describe("backend revoked-key attempt observability (HTTP level, settle-drain)",
     expect(serialized).not.toContain(REVOKED_KEY_ID);
   });
 
-  it("revoked vs unknown responses are byte-identical (401 INVALID_KEY_ID, same body) — no revocation oracle", async () => {
+  it("revoked vs unknown responses are identical modulo per-request requestId (401 INVALID_KEY_ID enveloped) — no revocation oracle", async () => {
     envRecord.BACKEND_HMAC_REVOKED_KEY_IDS = REVOKED_KEY_ID;
     let revokedStatus = 0;
     let revokedBody: unknown;
@@ -172,13 +183,25 @@ describe("backend revoked-key attempt observability (HTTP level, settle-drain)",
     }
     expect(revokedStatus).toBe(401);
     expect(unknownStatus).toBe(revokedStatus);
-    expect(unknownBody).toEqual(revokedBody);
-    expect(revokedBody).toEqual({ success: false, error: "INVALID_KEY_ID" });
-    // Slice 72 (NIT-2): byte-identical means the RAW response text and
-    // the content-type header match too, not only the parsed bodies —
-    // a parsed-body equality alone could hide a raw-byte/header oracle.
-    expect(unknownText).toBe(revokedText);
-    expect(revokedText).toBe(JSON.stringify({ success: false, error: "INVALID_KEY_ID" }));
+    // Slice 308 redesign (was RAW byte-identity, Slice 72 NIT-2):
+    // enveloped bodies carry a distinct per-request requestId by design
+    // (plan §2.2 rule 2 — minted per fetch), so the raw texts can no
+    // longer be byte-identical. The no-oracle intent is preserved by
+    // asserting field-exact equality of everything except requestId, and
+    // raw-text equality after normalizing only the requestId uuid (a
+    // parsed-body equality alone could hide a raw-byte/header oracle).
+    expectInvalidKeyIdEnvelope(revokedBody);
+    expectInvalidKeyIdEnvelope(unknownBody);
+    const stripRequestId = (b: unknown) => {
+      const e = (b as { error: { code: string; message: string; retryable: boolean } }).error;
+      return { error: { code: e.code, message: e.message, retryable: e.retryable } };
+    };
+    expect(stripRequestId(revokedBody)).toEqual({
+      error: { code: "INVALID_KEY_ID", message: "The signing key is not recognized.", retryable: false },
+    });
+    expect(stripRequestId(unknownBody)).toEqual(stripRequestId(revokedBody));
+    const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
+    expect(unknownText.replace(UUID_RE, "<requestId>")).toBe(revokedText.replace(UUID_RE, "<requestId>"));
     expect(unknownContentType).toBe(revokedContentType);
     expect(revokedContentType).toBe("application/json; charset=utf-8");
   });
@@ -194,9 +217,9 @@ describe("backend revoked-key attempt observability (HTTP level, settle-drain)",
       cap.stop();
       restoreRevokedEnv();
     }
-    const body = (await res.json()) as { success?: boolean; error?: string };
+    const body: unknown = await res.json();
     expect(res.status).toBe(401);
-    expect(body.error).toBe("INVALID_KEY_ID");
+    expectInvalidKeyIdEnvelope(body);
     expect(byEvent(cap.payloads, REVOKED_EVENT)).toHaveLength(0);
   });
 

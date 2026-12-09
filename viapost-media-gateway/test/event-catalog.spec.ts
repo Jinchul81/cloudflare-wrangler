@@ -74,7 +74,7 @@ function grantBody(overrides: Record<string, unknown> = {}): string {
   });
 }
 async function issueUrl(uuid: string, overrides: Record<string, unknown> = {}): Promise<string> {
-  const req = await sign("/_internal/v1/grants", "POST", uuid, grantBody({ uuid, idempotencyKey: uuid, ...overrides }));
+  const req = await sign("/_internal/v1/grants/ensure", "POST", uuid, grantBody({ uuid, idempotencyKey: uuid, ...overrides }));
   const res = await SELF.fetch(req);
   expect(res.status).toBe(200);
   return ((await res.json()) as { url: string }).url;
@@ -87,7 +87,7 @@ async function putOriginal() {
 describe("P0-19-T01 event catalog", () => {
   it("bad backend signature -> exactly one media.grant.auth_failed (401, GRANT_AUTH_FAILED), no secrets in payload", async () => {
     const cap = captureAll();
-    const req = await sign("/_internal/v1/grants", "POST", "d3518400-e29b-41d4-a716-446655440000", grantBody({ uuid: "d3518400-e29b-41d4-a716-446655440000", idempotencyKey: "d3518400-e29b-41d4-a716-446655440000" }), WRONG_SECRET);
+    const req = await sign("/_internal/v1/grants/ensure", "POST", "d3518400-e29b-41d4-a716-446655440000", grantBody({ uuid: "d3518400-e29b-41d4-a716-446655440000", idempotencyKey: "d3518400-e29b-41d4-a716-446655440000" }), WRONG_SECRET);
     const res = await SELF.fetch(req);
     cap.stop();
     expect(res.status).toBe(401);

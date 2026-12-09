@@ -115,7 +115,7 @@ function grantRequestBody(uuid: string, mediaFileId: string, fileSizeBytes: stri
 
 async function issueGrant(uuid: string, mediaFileId: string, fileSizeBytes: string, overrides: Record<string, unknown> = {}): Promise<Issued> {
   const rawBody = grantRequestBody(uuid, mediaFileId, fileSizeBytes, overrides);
-  const res = await SELF.fetch(await sign("/_internal/v1/grants", "POST", uuid, rawBody));
+  const res = await SELF.fetch(await sign("/_internal/v1/grants/ensure", "POST", uuid, rawBody));
   expect(res.status).toBe(200);
   const body = (await res.json()) as Issued;
   return body;
@@ -124,8 +124,23 @@ async function issueGrant(uuid: string, mediaFileId: string, fileSizeBytes: stri
 /** Signed Ensure without the 200 expectation (post-Begin stale-hint pins). */
 async function postGrantRaw(uuid: string, mediaFileId: string, fileSizeBytes: string, overrides: Record<string, unknown> = {}): Promise<{ status: number; body: Record<string, unknown> }> {
   const rawBody = grantRequestBody(uuid, mediaFileId, fileSizeBytes, overrides);
-  const res = await SELF.fetch(await sign("/_internal/v1/grants", "POST", uuid, rawBody));
+  const res = await SELF.fetch(await sign("/_internal/v1/grants/ensure", "POST", uuid, rawBody));
   return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+}
+
+// Slice 308 (Slice 292 T2): internal-plane errors are enveloped per
+// plan §2.2/§2.3. Mirrors the auth-freshness reference idiom, for
+// already-parsed internal bodies. Public-plane GET errors keep the
+// legacy `{success:false,error:"<CODE>"}` shape and are NOT asserted
+// through this helper.
+function expectInternalEnvelope(body: Record<string, unknown>, code: string, message: string, retryable: boolean): void {
+  expect(Object.keys(body)).toEqual(["error"]);
+  const error = body.error as { code: string; message: string; requestId: string; retryable: boolean };
+  expect(Object.keys(error).sort()).toEqual(["code", "message", "requestId", "retryable"]);
+  expect(error.code).toBe(code);
+  expect(error.message).toBe(message);
+  expect(error.retryable).toBe(retryable);
+  expect(error.requestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 }
 
 interface GroupApi {
@@ -614,7 +629,7 @@ describe("Slice 262 cross-group races + eviction + E2E mirror (Slice 234 Task 7)
     expect(winner.body.fenceGeneration).toBe(1);
     expect(typeof winner.body.tombstoneInstalledAt).toBe("string");
     expect(Number.isFinite(Date.parse(winner.body.tombstoneInstalledAt as string))).toBe(true);
-    expect(loser.body).toEqual({ success: false, error: "DELETION_FENCE_MISMATCH" });
+    expectInternalEnvelope(loser.body, "DELETION_FENCE_MISMATCH", "The deletion fence does not match.", false);
 
     expect(await facadeStub(media).fenceStatus()).toEqual({
       fenced: true,
@@ -630,7 +645,7 @@ describe("Slice 262 cross-group races + eviction + E2E mirror (Slice 234 Task 7)
 
     const loserDrain = await callDeletion("drain", media, loserId);
     expect(loserDrain.status).toBe(409);
-    expect(loserDrain.body).toEqual({ success: false, error: "DELETION_FENCE_MISMATCH" });
+    expectInternalEnvelope(loserDrain.body, "DELETION_FENCE_MISMATCH", "The deletion fence does not match.", false);
 
     expect(
       (await stub.settleGrantBytes({ reservationId: "s262-c1-res", bytesForwarded: "20", completion: "COMPLETED" })).decision,
@@ -646,7 +661,7 @@ describe("Slice 262 cross-group races + eviction + E2E mirror (Slice 234 Task 7)
 
     const loserDrainAfter = await callDeletion("drain", media, loserId);
     expect(loserDrainAfter.status).toBe(409);
-    expect(loserDrainAfter.body).toEqual({ success: false, error: "DELETION_FENCE_MISMATCH" });
+    expectInternalEnvelope(loserDrainAfter.body, "DELETION_FENCE_MISMATCH", "The deletion fence does not match.", false);
   }, 30_000);
 
   it("t7-cell 2: eviction mid-drain — held stream + Begin, GrantGroup recover() + fresh facade read keep fence/revocation and PENDING; settle COMPLETED; second recover() re-poll returns identical latched evidence", async () => {
@@ -839,7 +854,7 @@ describe("Slice 262 cross-group races + eviction + E2E mirror (Slice 234 Task 7)
       // Post-finalize: stale-hint Ensure 409, GET 410 (terminal retention).
       const stale = await postGrantRaw("e2620400-e29b-41d4-a716-446655440265", media, "20", { r2ObjectKey: e2eKey });
       expect(stale.status).toBe(409);
-      expect(stale.body.error).toBe("MEDIA_DELETION_FENCED");
+      expectInternalEnvelope(stale.body, "MEDIA_DELETION_FENCED", "The media resource has been deleted.", false);
       expect(stale.body.url).toBeUndefined();
 
       const afterGet = await SELF.fetch(provider.url);
