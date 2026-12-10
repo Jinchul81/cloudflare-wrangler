@@ -48,6 +48,8 @@ export default defineConfig({
           OPS_LOG_RETENTION_DAYS: "650",
           SECURITY_LOG_RETENTION_DAYS: "660",
           DEBUG_GRANT_RENEWAL_LOG: "false",
+          // Prod wrangler.jsonc sets "v2" (Phase B); default V1 tests pinned "v1" (V2 tests override).
+          GRANT_TOKEN_FORMAT: "v1",
           VIAPOST_MEDIA_ENVIRONMENT: "local",
           BACKEND_HMAC_KEYRING: JSON.stringify({ [KEY_ID]: BACKEND_SECRET }),
           GRANT_URL_SIGNING_KEYRING: JSON.stringify({ 7: SIGNING_SECRET }),
