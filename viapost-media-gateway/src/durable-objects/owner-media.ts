@@ -271,19 +271,18 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
       }
       // P0-09-R03 concurrency ceilings. Only Dashboard requests are
       // checked against / rejected by BOTH ceilings below; Provider
-      // requests are never rejected by them. Counting is NOT
-      // dashboard-only, though: every admitted stream (either access
-      // type) has an owner_media_active row, so active Provider streams
-      // count in both numerators for a later Dashboard admit. OPEN
-      // QUESTION (Slices 52/54, undecided): whether dashboard-only
-      // counting is intended — do not read the exemption above as
-      // settling that. Provider and Dashboard admits share the same
-      // daily quota row (check below).
+      // requests are never rejected by them. DASHBOARD-ONLY counting
+      // (settled policy, B21 — the open question from Slices 52/54 is
+      // now closed): only DASHBOARD_PREVIEW active rows count in either
+      // numerator, so active Provider streams never block a Dashboard
+      // admit. Provider and Dashboard admits still share the same daily
+      // quota row (check below); activeCount() (all rows) remains the
+      // snapshot()/alarm() lease-recovery surface.
       if (args.accessType === "DASHBOARD_PREVIEW") {
-        if (this.activeCount() >= args.maxDashboardStreamsPerUser) {
+        if (this.dashboardActiveCount() >= args.maxDashboardStreamsPerUser) {
           return { status: "REJECTED", reason: "CONCURRENCY_LIMIT" } as AdmissionResult;
         }
-        if (this.activeCountForMedia(args.mediaId) >= args.maxDashboardStreamsPerMedia) {
+        if (this.dashboardActiveCountForMedia(args.mediaId) >= args.maxDashboardStreamsPerMedia) {
           return { status: "REJECTED", reason: "CONCURRENCY_LIMIT" } as AdmissionResult;
         }
       }
@@ -309,9 +308,10 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
       // direct-DO-test fallback only.
       const admittedAtMs = args.nowMs ?? Date.now();
       this.ctx.storage.sql.exec(
-        "INSERT INTO owner_media_active (stream_id, media_id, expected_bytes, lease_deadline_ms, max_deadline_ms) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO owner_media_active (stream_id, media_id, access_type, expected_bytes, lease_deadline_ms, max_deadline_ms) VALUES (?, ?, ?, ?, ?, ?)",
         args.streamId,
         args.mediaId,
+        args.accessType,
         args.expectedBytes,
         admittedAtMs + (args.leaseTtlMs ?? STREAM_LEASE_TTL_MS),
         admittedAtMs + (args.maxStreamDurationMs ?? MAX_STREAM_DURATION_MS),
@@ -777,6 +777,7 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
       CREATE TABLE IF NOT EXISTS owner_media_active (
         stream_id TEXT PRIMARY KEY,
         media_id TEXT NOT NULL,
+        access_type TEXT NOT NULL DEFAULT 'DASHBOARD_PREVIEW',
         expected_bytes INTEGER NOT NULL,
         lease_deadline_ms INTEGER NOT NULL,
         max_deadline_ms INTEGER NOT NULL
@@ -815,6 +816,18 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
         revision INTEGER NOT NULL
       );
     `);
+    // B21 idempotent migration: pre-existing DO databases created
+    // owner_media_active without access_type. DEFAULT backfills any
+    // already-active rows as DASHBOARD_PREVIEW (the historic counting
+    // assumption); new rows always store args.accessType explicitly.
+    const cols = this.ctx.storage.sql.exec(
+      "PRAGMA table_info(owner_media_active)",
+    ).toArray() as { name: string }[];
+    if (!cols.some((c) => c.name === "access_type")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE owner_media_active ADD COLUMN access_type TEXT NOT NULL DEFAULT 'DASHBOARD_PREVIEW'",
+      );
+    }
   }
 
   private activeRow(streamId: string): ActiveRow | null {
@@ -844,6 +857,17 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
 
   private activeCountForMedia(mediaId: string): number {
     return this.countRows("SELECT COUNT(*) AS n FROM owner_media_active WHERE media_id = ?", mediaId);
+  }
+
+  /** B21: dashboard-only numerators for the Dashboard concurrency
+   *  ceilings. activeCount()/activeCountForMedia() above stay total-row
+   *  counts for snapshot().activeRows and alarm() lease recovery. */
+  private dashboardActiveCount(): number {
+    return this.countRows("SELECT COUNT(*) AS n FROM owner_media_active WHERE access_type = 'DASHBOARD_PREVIEW'");
+  }
+
+  private dashboardActiveCountForMedia(mediaId: string): number {
+    return this.countRows("SELECT COUNT(*) AS n FROM owner_media_active WHERE media_id = ? AND access_type = 'DASHBOARD_PREVIEW'", mediaId);
   }
 
   private isSettled(streamId: string): boolean {

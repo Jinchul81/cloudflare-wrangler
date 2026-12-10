@@ -25,17 +25,13 @@
 //   the shared daily quota and exempting them violates the requirement.
 //   T4 below therefore pins the ACTUAL shared-quota behavior.
 //
-// CHARACTERIZATION (actual code, flagged open question):
-//   T5 pins that provider active rows currently COUNT toward the
-//   Dashboard ceilings for later Dashboard admits (active.size at
-//   owner-media.ts:109 and the unconditional activeByMedia increment
-//   at :133 include provider streams). The catalog names say
-//   "Dashboard stream ceiling" (P0-09 settings :39-40), so dashboard-only
-//   counting is arguable; P0-09-R03's failure behavior (:60) only
-//   forbids rejecting PROVIDER for a dashboard ceiling, so this is not
-//   a proven spec defect and no src fix is made here. If dashboard-only
-//   counting is intended, T5 is the cell that must flip with a tracked
-//   dashboard-counter change in the DO.
+// DASHBOARD-ONLY CONCURRENCY COUNTING (settled policy, B21):
+//   The open question from Slices 52/54 is now settled: Provider active
+//   streams are EXCLUDED from Dashboard concurrency ceilings, while
+//   daily quota remains shared. T5 pins that provider streams do NOT
+//   block Dashboard admissions on either axis, while Dashboard streams
+//   themselves still enforce both ceilings. See also
+//   b21-dashboard-only-concurrency-and-ttl.spec.ts.
 //
 // All tests are characterization-green on current code by design
 // (no src change); they are labeled as such. Deterministic: Promise.all
@@ -190,22 +186,35 @@ describe("Slice 54 — concurrent mixed Dashboard+Provider quota race (gap D)", 
     expect(snap.activeRows).toBe(2);
   });
 
-  it("T5 CHARACTERIZATION (actual, flagged): provider active rows count toward later dashboard ceiling checks", async () => {
-    // Per-user axis: 0 dashboard streams active, 1 provider active,
-    // ceiling 1 -> dashboard rejected under current code
-    // (owner-media.ts:109 counts active.size, all access types).
+  it("T5 dashboard-only counting: provider active rows do NOT count toward dashboard ceilings, dashboard streams still enforce both", async () => {
+    // Per-user axis: 2 provider streams active (above per-user cap 1),
+    // 0 dashboard streams -> first dashboard admitted; the NEXT
+    // dashboard is rejected by the per-user ceiling (dashboard count 1).
     const o1 = owner("user:s54-prov-counts-user:owner");
-    expect((await o1.admit(args("s54-pc-p1", { accessType: "PROVIDER_FETCH", expectedBytes: 10, maxDashboardStreamsPerUser: 1, maxDashboardStreamsPerMedia: 10 }))).status).toBe("ADMITTED");
+    const provUser = { accessType: "PROVIDER_FETCH" as const, expectedBytes: 10, maxDashboardStreamsPerUser: 1, maxDashboardStreamsPerMedia: 10 };
+    expect((await o1.admit(args("s54-pc-p1", provUser))).status).toBe("ADMITTED");
+    expect((await o1.admit(args("s54-pc-p2", provUser))).status).toBe("ADMITTED");
     const d1 = await o1.admit(args("s54-pc-d1", { accessType: "DASHBOARD_PREVIEW", mediaId: "media-other", expectedBytes: 10, maxDashboardStreamsPerUser: 1, maxDashboardStreamsPerMedia: 10 }));
-    expect(d1.status).toBe("REJECTED");
-    expect(d1.reason).toBe("CONCURRENCY_LIMIT");
-    // Per-media axis: provider on the media fills the per-media count
-    // (owner-media.ts:133 increments activeByMedia for every admit).
+    expect(d1.status).toBe("ADMITTED");
+    const d1b = await o1.admit(args("s54-pc-d1b", { accessType: "DASHBOARD_PREVIEW", mediaId: "media-other2", expectedBytes: 10, maxDashboardStreamsPerUser: 1, maxDashboardStreamsPerMedia: 10 }));
+    expect(d1b.status).toBe("REJECTED");
+    expect(d1b.reason).toBe("CONCURRENCY_LIMIT");
+    // snapshot().activeRows still counts ALL rows (both access types)
+    // for lease recovery: 2 providers + 1 dashboard.
+    expect((await o1.snapshot()).activeRows).toBe(3);
+    // Per-media axis: providers on the media exceed the per-media cap,
+    // dashboard on same media still admitted up to the dashboard cap,
+    // next dashboard on that media rejected per-media.
     const o2 = owner("user:s54-prov-counts-media:owner");
-    expect((await o2.admit(args("s54-pc-p2", { accessType: "PROVIDER_FETCH", mediaId: "media-s54-x", expectedBytes: 10, maxDashboardStreamsPerUser: 10, maxDashboardStreamsPerMedia: 1 }))).status).toBe("ADMITTED");
+    const provMedia = { accessType: "PROVIDER_FETCH" as const, mediaId: "media-s54-x", expectedBytes: 10, maxDashboardStreamsPerUser: 10, maxDashboardStreamsPerMedia: 1 };
+    expect((await o2.admit(args("s54-pc-p3", provMedia))).status).toBe("ADMITTED");
+    expect((await o2.admit(args("s54-pc-p4", provMedia))).status).toBe("ADMITTED");
     const d2 = await o2.admit(args("s54-pc-d2", { accessType: "DASHBOARD_PREVIEW", mediaId: "media-s54-x", expectedBytes: 10, maxDashboardStreamsPerUser: 10, maxDashboardStreamsPerMedia: 1 }));
-    expect(d2.status).toBe("REJECTED");
-    expect(d2.reason).toBe("CONCURRENCY_LIMIT");
+    expect(d2.status).toBe("ADMITTED");
+    const d2b = await o2.admit(args("s54-pc-d2b", { accessType: "DASHBOARD_PREVIEW", mediaId: "media-s54-x", expectedBytes: 10, maxDashboardStreamsPerUser: 10, maxDashboardStreamsPerMedia: 1 }));
+    expect(d2b.status).toBe("REJECTED");
+    expect(d2b.reason).toBe("CONCURRENCY_LIMIT");
+    expect((await o2.snapshot()).activeRows).toBe(3); // 2 providers + 1 dashboard
   });
 
   it("T6 mixed settle interleaving (concurrent): provider full settle + dashboard partial settle land exactly once, final tallies order-independent", async () => {

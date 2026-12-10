@@ -10,6 +10,10 @@
   "workers_dev": false,
   "preview_urls": false,
 
+  "vars": {
+    "WORKERS_CACHE_MAX_OBJECT_SIZE_MB": "512"
+  },
+
   "cache": {
     "enabled": true
   },
@@ -40,6 +44,9 @@
 
   "env": {
     "staging": {
+      "vars": {
+        "WORKERS_CACHE_MAX_OBJECT_SIZE_MB": "512"
+      },
       "r2_buckets": [
         {
           "binding": "MEDIA_BUCKET",
