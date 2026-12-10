@@ -19,7 +19,7 @@ import {
   lookupActive,
 } from "../src/crypto/keyring";
 import { signToken, verifyToken } from "../src/crypto/grant-token";
-import { signTokenV2, verifyTokenV2, type V2TokenPayload } from "../src/crypto/grant-token-v2";
+import { signTokenV2, verifyTokenV2, V2_ACCESS_DASHBOARD_PREVIEW, type V2TokenPayload } from "../src/crypto/grant-token-v2";
 import { verifyBackendSignature } from "../src/crypto/backend-hmac";
 import { hmacHex, sha256Hex, bytesToHex, hexToBytes } from "../src/crypto/hash";
 import { base64UrlEncode, base64UrlDecode } from "../src/crypto/base64url";
@@ -149,20 +149,21 @@ describe("P0-06-R03 emergency revocation at the keyring layer", () => {
       grantId: "660e8400-e29b-41d4-a716-446655440001",
       filename: FILENAME,
       keyId: 1,
+      accessType: V2_ACCESS_DASHBOARD_PREVIEW,
     };
     const oldToken = await signTokenV2(SIGNING_SECRET_OLD, 1, payload, AUDIENCE);
     const revokedRing = signingKeyring({
       GRANT_URL_SIGNING_KEYRING: JSON.stringify({ 1: SIGNING_SECRET_OLD, 2: SIGNING_SECRET_NEW }),
       GRANT_URL_SIGNING_REVOKED_KEY_IDS: "1",
     });
-    expect(await verifyTokenV2(oldToken, revokedRing, AUDIENCE)).toEqual({
+    expect(await verifyTokenV2(oldToken, revokedRing, AUDIENCE, FILENAME)).toEqual({
       ok: false,
       reason: "UNKNOWN_SIGNING_KEY",
     });
 
     const active = revokedRing[0]!;
     const reissued = await signTokenV2(active.secret, active.id, { ...payload, keyId: active.id }, AUDIENCE);
-    const res = await verifyTokenV2(reissued, revokedRing, AUDIENCE);
+    const res = await verifyTokenV2(reissued, revokedRing, AUDIENCE, FILENAME);
     expect(res.ok).toBe(true);
     if (res.ok) {
       expect(res.payload.grantId).toBe(payload.grantId);
