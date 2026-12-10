@@ -2,9 +2,10 @@
 // admit() runs in one sync transaction: replay checks (settled marker,
 // then already-active), grant-status + immutable-metadata validation,
 // ceiling + quota checks, then reservation + active-row + usage-revision
-// together. Quota arithmetic and settlement now live in this same file
-// against the in-memory store below (persistent P0-05 tables have not
-// landed — see the mirrors note at the field declarations).
+// together. State is persistent SQLite (`this.ctx.storage.sql`, B6): the
+// active/settled/usage-day/sync tables below replace the former in-memory
+// mirrors, so every mutation inside transactionSync commits — or, on a
+// throw such as forceRollback's STORE_FAILURE, rolls back — atomically.
 import { DurableObject } from "cloudflare:workers";
 import {
   sendUsageSnapshotBatch,
@@ -129,9 +130,26 @@ interface CapturedSubmission {
   uncertainBytes: number;
 }
 
+interface DayRow {
+  date: string;
+  revision: number;
+  reservedBytes: number;
+  deliveredBytes: number;
+  uncertainBytes: number;
+}
+
+interface ActiveRow {
+  streamId: string;
+  mediaId: string;
+  expectedBytes: number;
+  leaseDeadlineMs: number;
+  maxDeadlineMs: number;
+}
+
 export class OwnerMediaDO extends DurableObject<never> {
   constructor(ctx: DurableObjectState<never>, env: never) {
     super(ctx, env);
+    this.ensureSchema();
   }
   async admit(args: AdmitArgs): Promise<AdmissionResult> {
     return this.ctx.storage.transactionSync(() => {
@@ -142,14 +160,14 @@ export class OwnerMediaDO extends DurableObject<never> {
       // already-active stream (same live execution, P0-11-R03) recovers
       // proof of the original admission without a second charge, a second
       // revision advance, or a second active row.
-      if (this.settledMarkers.has(args.streamId)) {
+      if (this.isSettled(args.streamId)) {
         return { status: "REJECTED", reason: "ALREADY_SETTLED" } as AdmissionResult;
       }
-      if (this.active.has(args.streamId)) {
+      if (this.activeRow(args.streamId)) {
         return {
           status: "ADMITTED",
           reservationId: args.streamId,
-          usageRevision: this.lastDay?.revision ?? 0,
+          usageRevision: this.dayRow()?.revision ?? 0,
         } as AdmissionResult;
       }
       // Slice 259 (Task 6 / W3): the deletion-fence check sits AFTER the
@@ -166,32 +184,33 @@ export class OwnerMediaDO extends DurableObject<never> {
       if (args.expectedBytes > args.fileSizeBytes) {
         return { status: "REJECTED", reason: "METADATA_MISMATCH" } as AdmissionResult;
       }
+      // Day binding runs BEFORE the forceRollback throw (unlike the old
+      // in-memory mirror, where the switch was simply not yet applied):
+      // usageFor() writes the (possibly switched) day row inside this
+      // transaction, so the throw below genuinely rolls that SQLite write
+      // back — the previous day row is restored unchanged.
+      const day = this.usageFor(args.utcDate);
       if (args.forceRollback) {
-        // Simulate a store failure BEFORE any write in this transaction:
-        // this throw runs ahead of usageFor() and every mutation below,
-        // so there is no reservation/day/active-row change to roll back.
+        // Simulate a store failure AFTER the day-row write above and
+        // BEFORE any reservation/active-row write: throwing here rolls
+        // the whole transaction back, schema writes included.
         throw new Error("STORE_FAILURE");
       }
-      const day = this.usageFor(args.utcDate);
       // P0-09-R03 concurrency ceilings. Only Dashboard requests are
       // checked against / rejected by BOTH ceilings below; Provider
       // requests are never rejected by them. Counting is NOT
       // dashboard-only, though: every admitted stream (either access
-      // type) increments active / activeByMedia (below), so active
-      // Provider streams count in both numerators for a later
-      // Dashboard admit. OPEN QUESTION (Slices 52/54, undecided):
-      // whether dashboard-only counting is intended — do not read the
-      // exemption above as settling that. Provider and Dashboard
-      // admits share the same daily quota row (check below).
+      // type) has an owner_media_active row, so active Provider streams
+      // count in both numerators for a later Dashboard admit. OPEN
+      // QUESTION (Slices 52/54, undecided): whether dashboard-only
+      // counting is intended — do not read the exemption above as
+      // settling that. Provider and Dashboard admits share the same
+      // daily quota row (check below).
       if (args.accessType === "DASHBOARD_PREVIEW") {
-        if (this.active.size >= args.maxDashboardStreamsPerUser) {
+        if (this.activeCount() >= args.maxDashboardStreamsPerUser) {
           return { status: "REJECTED", reason: "CONCURRENCY_LIMIT" } as AdmissionResult;
         }
-        let perMedia = 0;
-        for (const id of this.activeByMedia.keys()) {
-          if (id === args.mediaId) perMedia = this.activeByMedia.get(id) ?? 0;
-        }
-        if (perMedia >= args.maxDashboardStreamsPerMedia) {
+        if (this.activeCountForMedia(args.mediaId) >= args.maxDashboardStreamsPerMedia) {
           return { status: "REJECTED", reason: "CONCURRENCY_LIMIT" } as AdmissionResult;
         }
       }
@@ -207,10 +226,7 @@ export class OwnerMediaDO extends DurableObject<never> {
       }
       day.reservedBytes += args.expectedBytes;
       day.revision += 1;
-      this.active.add(args.streamId);
-      this.activeByMedia.set(args.mediaId, (this.activeByMedia.get(args.mediaId) ?? 0) + 1);
-      this.mediaByStream.set(args.streamId, args.mediaId);
-      this.reservationByStream.set(args.streamId, args.expectedBytes);
+      this.persistDay(day);
       // P0-10-R04: record per-stream deadlines at admission. Both are
       // anchored at admission time and are distinct clocks: the
       // maximum-duration deadline ends delivery (normal measured
@@ -219,10 +235,14 @@ export class OwnerMediaDO extends DurableObject<never> {
       // (Gateway HTTP path); the provisional constants are the
       // direct-DO-test fallback only.
       const admittedAtMs = args.nowMs ?? Date.now();
-      this.deadlineByStream.set(args.streamId, {
-        leaseDeadlineMs: admittedAtMs + (args.leaseTtlMs ?? STREAM_LEASE_TTL_MS),
-        maxDeadlineMs: admittedAtMs + (args.maxStreamDurationMs ?? MAX_STREAM_DURATION_MS),
-      });
+      this.ctx.storage.sql.exec(
+        "INSERT INTO owner_media_active (stream_id, media_id, expected_bytes, lease_deadline_ms, max_deadline_ms) VALUES (?, ?, ?, ?, ?)",
+        args.streamId,
+        args.mediaId,
+        args.expectedBytes,
+        admittedAtMs + (args.leaseTtlMs ?? STREAM_LEASE_TTL_MS),
+        admittedAtMs + (args.maxStreamDurationMs ?? MAX_STREAM_DURATION_MS),
+      );
       return {
         status: "ADMITTED",
         reservationId: args.streamId,
@@ -241,24 +261,24 @@ export class OwnerMediaDO extends DurableObject<never> {
    */
   async settle(streamId: string, enqueuedBytes: number, nowMs?: number): Promise<{ status: "SETTLED" | "ALREADY_SETTLED"; deliveredBytes?: number }> {
     return this.ctx.storage.transactionSync(() => {
+      this.ensureSchema();
       // Controlled clock (P0-10-T04): accepted for timeline tests;
       // settlement itself does not depend on it (measured bytes only).
       void nowMs;
-      if (this.settledMarkers.has(streamId)) return { status: "ALREADY_SETTLED" } as const;
-      const reservation = this.reservationByStream.get(streamId) ?? 0;
-      if (!this.active.has(streamId)) return { status: "ALREADY_SETTLED" } as const;
-      this.active.delete(streamId);
-      this.reservationByStream.delete(streamId);
-      this.deadlineByStream.delete(streamId);
-      this.releaseMediaSlot(streamId);
-      if (!this.lastDay) {
-        this.settledMarkers.add(streamId);
+      if (this.isSettled(streamId)) return { status: "ALREADY_SETTLED" } as const;
+      const row = this.activeRow(streamId);
+      if (!row) return { status: "ALREADY_SETTLED" } as const;
+      this.rawExec("DELETE FROM owner_media_active WHERE stream_id = ?", streamId);
+      const day = this.dayRow();
+      if (!day) {
+        this.markSettled(streamId);
         return { status: "SETTLED", deliveredBytes: 0 } as const;
       }
-      this.lastDay.reservedBytes -= reservation;
-      this.lastDay.deliveredBytes += enqueuedBytes;
-      this.lastDay.revision += 1;
-      this.settledMarkers.add(streamId);
+      day.reservedBytes -= row.expectedBytes;
+      day.deliveredBytes += enqueuedBytes;
+      day.revision += 1;
+      this.persistDay(day);
+      this.markSettled(streamId);
       return { status: "SETTLED", deliveredBytes: enqueuedBytes } as const;
     });
   }
@@ -275,24 +295,24 @@ export class OwnerMediaDO extends DurableObject<never> {
    */
   async recoverLease(streamId: string, nowMs?: number): Promise<{ status: "UNCERTAIN" | "ALREADY_SETTLED" | "TOO_EARLY"; uncertainBytes?: number }> {
     return this.ctx.storage.transactionSync(() => {
-      if (this.settledMarkers.has(streamId)) return { status: "ALREADY_SETTLED" } as const;
-      if (!this.active.has(streamId)) return { status: "ALREADY_SETTLED" } as const;
-      const dl = this.deadlineByStream.get(streamId);
+      this.ensureSchema();
+      if (this.isSettled(streamId)) return { status: "ALREADY_SETTLED" } as const;
+      const row = this.activeRow(streamId);
+      if (!row) return { status: "ALREADY_SETTLED" } as const;
       const now = nowMs ?? Date.now();
-      if (dl && now < dl.leaseDeadlineMs) return { status: "TOO_EARLY" } as const;
-      const reservation = this.reservationByStream.get(streamId) ?? 0;
-      this.active.delete(streamId);
-      this.reservationByStream.delete(streamId);
-      this.deadlineByStream.delete(streamId);
-      this.releaseMediaSlot(streamId);
-      if (!this.lastDay) {
-        this.settledMarkers.add(streamId);
+      if (now < row.leaseDeadlineMs) return { status: "TOO_EARLY" } as const;
+      const reservation = row.expectedBytes;
+      this.rawExec("DELETE FROM owner_media_active WHERE stream_id = ?", streamId);
+      const day = this.dayRow();
+      if (!day) {
+        this.markSettled(streamId);
         return { status: "UNCERTAIN", uncertainBytes: reservation } as const;
       }
-      this.lastDay.reservedBytes -= reservation;
-      this.lastDay.uncertainBytes += reservation;
-      this.lastDay.revision += 1;
-      this.settledMarkers.add(streamId);
+      day.reservedBytes -= reservation;
+      day.uncertainBytes += reservation;
+      day.revision += 1;
+      this.persistDay(day);
+      this.markSettled(streamId);
       return { status: "UNCERTAIN", uncertainBytes: reservation } as const;
     });
   }
@@ -304,10 +324,10 @@ export class OwnerMediaDO extends DurableObject<never> {
   }> {
     return this.ctx.storage.transactionSync(() => {
       this.ensureSchema();
-      const day = this.lastDay;
+      const day = this.dayRow();
       return {
-        activeRows: this.active.size,
-        settledMarkers: this.settledMarkers.size,
+        activeRows: this.activeCount(),
+        settledMarkers: this.settledCount(),
         usageRow: day
           ? {
               date: day.date,
@@ -324,8 +344,8 @@ export class OwnerMediaDO extends DurableObject<never> {
   /**
    * P0-18-R03 capture: return the exact (date, revision) pairs with
    * usage_revision > synced_revision, and record the submission
-   * boundary in pendingCapture before any network call (in-memory
-   * pending P0-05). The boundary is per-date.
+   * boundary in pendingCapture before any network call (persisted in
+   * owner_media_sync_state.pending_revision). The boundary is per-date.
    *
    * Ordering invariant: the boundary is recorded before the network call;
    * acknowledgements may only advance watermarks for revisions that were
@@ -333,7 +353,7 @@ export class OwnerMediaDO extends DurableObject<never> {
    * the watermark never moves backward.
    *
    * T10/T11 usage batch: the returned counters are copied from the same
-   * lastDay row inside this same transactionSync as the (date, revision)
+   * day row inside this same transactionSync as the (date, revision)
    * boundary, so a captured entry is a consistent same-revision snapshot.
    * The pending boundary itself remains revision-only (unchanged
    * acknowledgement rules); counters are primitives copied by value, so
@@ -341,6 +361,7 @@ export class OwnerMediaDO extends DurableObject<never> {
    */
   async capturePendingSubmissions(): Promise<CapturedSubmission[]> {
     return this.ctx.storage.transactionSync(() => {
+      this.ensureSchema();
       const captured = this.captureLocked();
       return captured ? [captured] : [];
     });
@@ -352,19 +373,20 @@ export class OwnerMediaDO extends DurableObject<never> {
    * runs per call; there is no retry loop, scheduler, or trigger here.
    *
    * Overlap invariant: at most one attempt is in flight at a time
-   * (`usageSyncInFlight` token, claimed in the same transaction as the
-   * capture). A concurrent call returns `already-in-flight` without
-   * capturing or sending. When the transport resolves, the outcome is
-   * applied only if this attempt still owns the flight token AND the
-   * pending boundary still equals this attempt's captured
-   * (date, revision); otherwise the outcome is `stale` — it advances no
-   * watermark and deletes no pending boundary, so a stale result can
-   * never advance (or erase) a different capture. Acks additionally
-   * re-check exact (date, revision) equality against the captured entry
-   * before advancing `syncedRevisions`. Omitted/fenced, malformed,
-   * rejected, and failed outcomes carry no acks and leave the watermark
-   * unchanged (the pending boundary is cleared only when it is still
-   * this attempt's own, so the revision remains re-capturable).
+   * (`owner_media_flight` token row, claimed in the same transaction as
+   * the capture and compared by (date, revision) value). A concurrent
+   * call returns `already-in-flight` without capturing or sending. When
+   * the transport resolves, the outcome is applied only if this attempt
+   * still owns the flight token AND the pending boundary still equals
+   * this attempt's captured (date, revision); otherwise the outcome is
+   * `stale` — it advances no watermark and deletes no pending boundary,
+   * so a stale result can never advance (or erase) a different capture.
+   * Acks additionally re-check exact (date, revision) equality against
+   * the captured entry before advancing synced revisions. Omitted/
+   * fenced, malformed, rejected, and failed outcomes carry no acks and
+   * leave the watermark unchanged (the pending boundary is cleared
+   * only when it is still this attempt's own, so the revision remains
+   * re-capturable).
    */
   async syncUsageBatchOnce(args: UsageBatchSyncArgs): Promise<UsageBatchSyncResult> {
     type Start =
@@ -372,12 +394,16 @@ export class OwnerMediaDO extends DurableObject<never> {
       | { kind: "no-pending"; watermark: number }
       | { kind: "start"; captured: CapturedSubmission; flight: { date: string; revision: number } };
     const start = this.ctx.storage.transactionSync((): Start => {
-      const watermark = () => (this.lastDay ? this.syncedRevisionFor(this.lastDay.date) : 0);
-      if (this.usageSyncInFlight) return { kind: "already-in-flight", watermark: watermark() };
+      this.ensureSchema();
+      const watermark = () => {
+        const day = this.dayRow();
+        return day ? this.syncedRevisionFor(day.date) : 0;
+      };
+      if (this.flightRow()) return { kind: "already-in-flight", watermark: watermark() };
       const captured = this.captureLocked();
       if (!captured) return { kind: "no-pending", watermark: watermark() };
       const flight = { date: captured.date, revision: captured.revision };
-      this.usageSyncInFlight = flight;
+      this.setFlight(flight);
       return { kind: "start", captured, flight };
     });
     if (start.kind === "already-in-flight") return { kind: "already-in-flight", acked: 0, watermark: start.watermark };
@@ -407,10 +433,15 @@ export class OwnerMediaDO extends DurableObject<never> {
     }
 
     return this.ctx.storage.transactionSync((): UsageBatchSyncResult => {
-      const isMine = this.usageSyncInFlight === flight;
-      if (isMine) this.usageSyncInFlight = null;
+      this.ensureSchema();
+      const currentFlight = this.flightRow();
+      const isMine =
+        currentFlight !== null &&
+        currentFlight.date === flight.date &&
+        currentFlight.revision === flight.revision;
+      if (isMine) this.clearFlight();
       const watermark = this.syncedRevisionFor(captured.date);
-      if (!isMine || this.pendingCapture.get(captured.date) !== captured.revision) {
+      if (!isMine || this.pendingRevisionFor(captured.date) !== captured.revision) {
         return { kind: "stale", outcome, acked: 0, watermark };
       }
       let acked = 0;
@@ -419,12 +450,12 @@ export class OwnerMediaDO extends DurableObject<never> {
           if (ack.date !== captured.date || ack.revision !== captured.revision) continue;
           const cur = this.syncedRevisionFor(ack.date);
           if (ack.revision > cur) {
-            this.syncedRevisions.set(ack.date, ack.revision);
+            this.setSyncedRevision(ack.date, ack.revision);
             acked += 1;
           }
         }
       }
-      this.pendingCapture.delete(captured.date);
+      this.clearPendingRevision(captured.date);
       return { kind: "completed", outcome, acked, watermark: this.syncedRevisionFor(captured.date) };
     });
   }
@@ -432,16 +463,17 @@ export class OwnerMediaDO extends DurableObject<never> {
   /** Capture body shared by capturePendingSubmissions/syncUsageBatchOnce;
    *  must run inside transactionSync (the caller owns the transaction). */
   private captureLocked(): CapturedSubmission | null {
-    if (!this.lastDay) return null;
-    const synced = this.syncedRevisionFor(this.lastDay.date);
-    if (this.lastDay.revision <= synced) return null;
-    this.pendingCapture.set(this.lastDay.date, this.lastDay.revision);
+    const day = this.dayRow();
+    if (!day) return null;
+    const synced = this.syncedRevisionFor(day.date);
+    if (day.revision <= synced) return null;
+    this.setPendingRevision(day.date, day.revision);
     return {
-      date: this.lastDay.date,
-      revision: this.lastDay.revision,
-      deliveredBytes: this.lastDay.deliveredBytes,
-      reservedBytes: this.lastDay.reservedBytes,
-      uncertainBytes: this.lastDay.uncertainBytes,
+      date: day.date,
+      revision: day.revision,
+      deliveredBytes: day.deliveredBytes,
+      reservedBytes: day.reservedBytes,
+      uncertainBytes: day.uncertainBytes,
     };
   }
 
@@ -452,28 +484,32 @@ export class OwnerMediaDO extends DurableObject<never> {
    */
   async ackSubmissions(acks: { date: string; revision: number }[]): Promise<{ acked: number; watermark: number }> {
     return this.ctx.storage.transactionSync(() => {
+      this.ensureSchema();
       let acked = 0;
       let watermark = 0;
       for (const a of acks) {
-        const captured = this.pendingCapture.get(a.date);
+        const captured = this.pendingRevisionFor(a.date);
         if (captured === undefined) continue;
         if (a.revision > captured) continue;
         const cur = this.syncedRevisionFor(a.date);
         if (a.revision > cur) {
-          this.syncedRevisions.set(a.date, Math.max(cur, a.revision));
+          this.setSyncedRevision(a.date, Math.max(cur, a.revision));
           acked += 1;
         }
-        this.pendingCapture.delete(a.date);
+        this.clearPendingRevision(a.date);
         watermark = Math.max(watermark, this.syncedRevisionFor(a.date) || 0);
       }
-      return { acked, watermark: this.lastDay ? this.syncedRevisionFor(this.lastDay.date) : watermark };
+      const day = this.dayRow();
+      return { acked, watermark: day ? this.syncedRevisionFor(day.date) : watermark };
     });
   }
 
   async syncWatermark(): Promise<number> {
     return this.ctx.storage.transactionSync(() => {
-      if (!this.lastDay) return 0;
-      return this.syncedRevisionFor(this.lastDay.date);
+      this.ensureSchema();
+      const day = this.dayRow();
+      if (!day) return 0;
+      return this.syncedRevisionFor(day.date);
     });
   }
 
@@ -484,68 +520,198 @@ export class OwnerMediaDO extends DurableObject<never> {
    */
   async streamDeadline(streamId: string): Promise<{ leaseDeadlineMs: number | null; maxDeadlineMs: number | null } | null> {
     return this.ctx.storage.transactionSync(() => {
-      const dl = this.deadlineByStream.get(streamId);
-      if (!dl) return null;
-      return { leaseDeadlineMs: dl.leaseDeadlineMs, maxDeadlineMs: dl.maxDeadlineMs };
+      this.ensureSchema();
+      const row = this.activeRow(streamId);
+      if (!row) return null;
+      return { leaseDeadlineMs: row.leaseDeadlineMs, maxDeadlineMs: row.maxDeadlineMs };
     });
   }
 
-  private syncedRevisionFor(date: string): number {
-    return this.syncedRevisions.get(date) ?? 0;
-  }
+  // ---- SQLite helpers (all must run inside transactionSync, except the
+  // constructor's ensureSchema which follows the TenantQuotaDO pattern). ----
 
-  // Free the per-media concurrency slot taken at admission for every
-  // admitted stream (Dashboard and Provider alike — see the ceiling
-  // counting note in admit()). Called exactly once per terminal
-  // outcome (settle / lease recovery); the mediaByStream entry's
-  // absence makes any repeat call a no-op.
-  private releaseMediaSlot(streamId: string): void {
-    const mediaId = this.mediaByStream.get(streamId);
-    if (mediaId === undefined) return;
-    this.mediaByStream.delete(streamId);
-    const count = this.activeByMedia.get(mediaId) ?? 0;
-    if (count <= 1) this.activeByMedia.delete(mediaId);
-    else this.activeByMedia.set(mediaId, count - 1);
+  private rawExec(sql: string, ...binds: unknown[]): void {
+    this.ctx.storage.sql.exec(sql, ...(binds as never[]));
   }
 
   private ensureSchema(): void {
-    // No-op placeholder: this file provisions no SQLite tables.
-    // State is the in-memory mirrors below (pending P0-05), so
-    // nothing here survives DO eviction.
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS owner_media_active (
+        stream_id TEXT PRIMARY KEY,
+        media_id TEXT NOT NULL,
+        expected_bytes INTEGER NOT NULL,
+        lease_deadline_ms INTEGER NOT NULL,
+        max_deadline_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_owner_media_active_media ON owner_media_active (media_id);
+      CREATE TABLE IF NOT EXISTS owner_media_settled (
+        stream_id TEXT PRIMARY KEY
+      );
+      CREATE TABLE IF NOT EXISTS owner_media_usage_day (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        date TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        reserved_bytes INTEGER NOT NULL,
+        delivered_bytes INTEGER NOT NULL,
+        uncertain_bytes INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS owner_media_sync_state (
+        date TEXT PRIMARY KEY,
+        synced_revision INTEGER NOT NULL DEFAULT 0,
+        pending_revision INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS owner_media_flight (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        date TEXT NOT NULL,
+        revision INTEGER NOT NULL
+      );
+    `);
   }
 
-  // In-memory mirrors for slice 3a; persistent tables arrive with P0-05
-  // schema work. Kept in the DO instance so multiple test cases share one
-  // owner identity per test user.
-  private active = new Set<string>();
-  private activeByMedia = new Map<string, number>();
-  private mediaByStream = new Map<string, string>();
-  private reservationByStream = new Map<string, number>();
-  private deadlineByStream = new Map<string, { leaseDeadlineMs: number; maxDeadlineMs: number }>();
-  private settledMarkers = new Set<string>();
-  private lastDay: { date: string; revision: number; reservedBytes: number; deliveredBytes: number; uncertainBytes: number } | null = null;
-  private pendingCapture = new Map<string, number>();
-  private syncedRevisions = new Map<string, number>();
-  // Task 4 seam: token of the single in-flight syncUsageBatchOnce attempt
-  // (null when idle). Identity-compared on completion; see that method.
-  private usageSyncInFlight: { date: string; revision: number } | null = null;
+  private activeRow(streamId: string): ActiveRow | null {
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT stream_id, media_id, expected_bytes, lease_deadline_ms, max_deadline_ms FROM owner_media_active WHERE stream_id = ?",
+      streamId,
+    ).toArray() as { stream_id: string; media_id: string; expected_bytes: number; lease_deadline_ms: number; max_deadline_ms: number }[];
+    const r = rows[0];
+    if (!r) return null;
+    return {
+      streamId: r.stream_id,
+      mediaId: r.media_id,
+      expectedBytes: r.expected_bytes,
+      leaseDeadlineMs: r.lease_deadline_ms,
+      maxDeadlineMs: r.max_deadline_ms,
+    };
+  }
 
-  // Single-row in-memory day binding (pending P0-05): only the most
-  // recent date is kept in lastDay. A date change discards the
-  // previous row's counters/revision and starts a fresh zero row at
-  // revision 0 — prior-day rows are not retained in this mirror.
-  // admit() calls this BEFORE the ceiling/quota checks, so a
-  // rejection on a new date still persists the switch (no throw,
-  // hence no rollback of this JS mutation); the forceRollback
-  // throw is the exception — it precedes usageFor(). settle() /
-  // recoverLease() then book against whatever lastDay is current,
-  // not necessarily the admission-date row. Whether
-  // switch-on-rejection / cross-day booking is intended is
+  private countRows(sql: string, ...binds: unknown[]): number {
+    const rows = this.ctx.storage.sql.exec(sql, ...(binds as never[])).toArray() as { n: number }[];
+    return rows[0]?.n ?? 0;
+  }
+
+  private activeCount(): number {
+    return this.countRows("SELECT COUNT(*) AS n FROM owner_media_active");
+  }
+
+  private activeCountForMedia(mediaId: string): number {
+    return this.countRows("SELECT COUNT(*) AS n FROM owner_media_active WHERE media_id = ?", mediaId);
+  }
+
+  private isSettled(streamId: string): boolean {
+    return this.countRows("SELECT COUNT(*) AS n FROM owner_media_settled WHERE stream_id = ?", streamId) > 0;
+  }
+
+  private settledCount(): number {
+    return this.countRows("SELECT COUNT(*) AS n FROM owner_media_settled");
+  }
+
+  private markSettled(streamId: string): void {
+    this.rawExec("INSERT OR IGNORE INTO owner_media_settled (stream_id) VALUES (?)", streamId);
+  }
+
+  private dayRow(): DayRow | null {
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT date, revision, reserved_bytes, delivered_bytes, uncertain_bytes FROM owner_media_usage_day WHERE id = 1",
+    ).toArray() as { date: string; revision: number; reserved_bytes: number; delivered_bytes: number; uncertain_bytes: number }[];
+    const r = rows[0];
+    if (!r) return null;
+    return {
+      date: r.date,
+      revision: r.revision,
+      reservedBytes: r.reserved_bytes,
+      deliveredBytes: r.delivered_bytes,
+      uncertainBytes: r.uncertain_bytes,
+    };
+  }
+
+  private persistDay(day: DayRow): void {
+    this.rawExec(
+      "INSERT OR REPLACE INTO owner_media_usage_day (id, date, revision, reserved_bytes, delivered_bytes, uncertain_bytes) VALUES (1, ?, ?, ?, ?, ?)",
+      day.date,
+      day.revision,
+      day.reservedBytes,
+      day.deliveredBytes,
+      day.uncertainBytes,
+    );
+  }
+
+  private syncRow(date: string): { syncedRevision: number; pendingRevision: number | undefined } {
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT synced_revision, pending_revision FROM owner_media_sync_state WHERE date = ?",
+      date,
+    ).toArray() as { synced_revision: number; pending_revision: number | null }[];
+    const r = rows[0];
+    if (!r) return { syncedRevision: 0, pendingRevision: undefined };
+    return {
+      syncedRevision: r.synced_revision,
+      pendingRevision: r.pending_revision === null ? undefined : r.pending_revision,
+    };
+  }
+
+  private syncedRevisionFor(date: string): number {
+    return this.syncRow(date).syncedRevision;
+  }
+
+  private pendingRevisionFor(date: string): number | undefined {
+    return this.syncRow(date).pendingRevision;
+  }
+
+  private setSyncedRevision(date: string, revision: number): void {
+    this.rawExec(
+      "INSERT INTO owner_media_sync_state (date, synced_revision, pending_revision) VALUES (?, ?, NULL) ON CONFLICT(date) DO UPDATE SET synced_revision = excluded.synced_revision",
+      date,
+      revision,
+    );
+  }
+
+  private setPendingRevision(date: string, revision: number): void {
+    this.rawExec(
+      "INSERT INTO owner_media_sync_state (date, synced_revision, pending_revision) VALUES (?, 0, ?) ON CONFLICT(date) DO UPDATE SET pending_revision = excluded.pending_revision",
+      date,
+      revision,
+    );
+  }
+
+  private clearPendingRevision(date: string): void {
+    this.rawExec("UPDATE owner_media_sync_state SET pending_revision = NULL WHERE date = ?", date);
+  }
+
+  private flightRow(): { date: string; revision: number } | null {
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT date, revision FROM owner_media_flight WHERE id = 1",
+    ).toArray() as { date: string; revision: number }[];
+    const r = rows[0];
+    return r ? { date: r.date, revision: r.revision } : null;
+  }
+
+  private setFlight(flight: { date: string; revision: number }): void {
+    this.rawExec(
+      "INSERT OR REPLACE INTO owner_media_flight (id, date, revision) VALUES (1, ?, ?)",
+      flight.date,
+      flight.revision,
+    );
+  }
+
+  private clearFlight(): void {
+    this.rawExec("DELETE FROM owner_media_flight WHERE id = 1");
+  }
+
+  // Single-row day binding (Slice 63 characterization, preserved verbatim
+  // by B6): only the most recent date is kept (owner_media_usage_day id=1).
+  // A date change discards the previous row's counters/revision and starts
+  // a fresh zero row at revision 0 — prior-day rows are not retained.
+  // admit() calls this BEFORE the ceiling/quota checks, so a rejection on
+  // a new date still persists the switch (no throw, hence no rollback of
+  // the SQL write); the forceRollback throw now follows this write and
+  // rolls it back in SQLite. settle() / recoverLease() then book against
+  // whatever day row is current, not necessarily the admission-date row.
+  // Whether switch-on-rejection / cross-day booking is intended is
   // unresolved (Slice 53 observation; P0-05 redesign).
-  private usageFor(date: string): { date: string; revision: number; reservedBytes: number; deliveredBytes: number; uncertainBytes: number } {
-    if (!this.lastDay || this.lastDay.date !== date) {
-      this.lastDay = { date, revision: 0, reservedBytes: 0, deliveredBytes: 0, uncertainBytes: 0 };
-    }
-    return this.lastDay;
+  private usageFor(date: string): DayRow {
+    const current = this.dayRow();
+    if (current && current.date === date) return current;
+    const fresh: DayRow = { date, revision: 0, reservedBytes: 0, deliveredBytes: 0, uncertainBytes: 0 };
+    this.persistDay(fresh);
+    return fresh;
   }
 }
