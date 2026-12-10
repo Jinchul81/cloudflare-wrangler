@@ -77,5 +77,46 @@
 
   "triggers": {
     "crons": ["*/5 * * * *"]
+  },
+
+  "env": {
+    "staging": {
+      "secrets": {
+        "required": ["BACKEND_HMAC_KEYRING", "GRANT_URL_SIGNING_KEYRING", "GRANT_LOOKUP_KEYRING"]
+      },
+      "vars": {
+        "MEDIA_PUBLIC_HOSTNAME": "media.viapost.net",
+        "MEDIA_ALLOWED_HOSTNAMES": "media.viapost.net",
+        "MEDIA_READ_MODE": "CACHE_FIRST",
+        "ACTIVE_DELIVERY_VERSION": "2",
+        "MAX_GRANTS_PER_GROUP": "64",
+        "MAX_GRANT_TTL_SECONDS": "7200",
+        "AUTH_CLOCK_SKEW_SECONDS": "300",
+        "CORS_ALLOWED_ORIGINS": "https://dash.viapost.net",
+        "GRANT_TOKEN_FORMAT": "v2",
+        "VIAPOST_MEDIA_ENVIRONMENT": "staging"
+      },
+      "durable_objects": {
+        "bindings": [
+          { "name": "IDEMPOTENCY_INDEX", "class_name": "IdempotencyIndexDO" },
+          { "name": "SHARD_ALLOCATOR", "class_name": "ShardAllocatorDO" },
+          { "name": "GRANT_GROUP", "class_name": "GrantGroupDO" },
+          { "name": "TENANT_QUOTA", "class_name": "TenantQuotaDO" },
+          { "name": "USER_ACCESS", "class_name": "UserAccessDO" },
+          { "name": "OWNER_MEDIA", "class_name": "OwnerMediaDO" },
+          { "name": "REVOCATION_STORE", "class_name": "RevocationStoreDO" },
+          { "name": "MEDIA_DELETION", "class_name": "MediaDeletionDO" }
+        ]
+      },
+      "services": [
+        { "binding": "MEDIA_READER", "service": "viapost-media-reader" }
+      ],
+      "r2_buckets": [
+        {
+          "binding": "MEDIA_BUCKET",
+          "bucket_name": "viapost-media-dev"
+        }
+      ]
+    }
   }
 }
