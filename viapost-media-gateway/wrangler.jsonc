@@ -104,11 +104,12 @@
   },
 
   "triggers": {
-    "crons": ["*/5 * * * *"]
+    "crons": ["0 * * * *"]
   },
 
   "env": {
     "staging": {
+      "triggers": { "crons": [] },
       "workers_dev": true,
       "cache": {
         "enabled": true,

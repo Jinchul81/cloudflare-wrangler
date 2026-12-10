@@ -365,7 +365,7 @@ export async function markStreamStartedBoth(
  * is retired only after its Grants have expired AND its pending intents
  * are empty. The sweep never deletes a Grant or a Tenant reservation.
  */
-export async function drainPendingIntents(env: GatewayEnv): Promise<{ delivered: number; failed: number }> {
+export async function drainPendingIntents(env: GatewayEnv, groupsCache?: Map<string, number[]>): Promise<{ delivered: number; failed: number }> {
   // P0: sweep Active + explicitly Retained versions (not just Active,
   // and never a numeric lookback window).
   const versions = versionsForDispatcher(env);
@@ -382,9 +382,11 @@ export async function drainPendingIntents(env: GatewayEnv): Promise<{ delivered:
       // uncounted and event-less, exactly as the old swallow behaved;
       // only the blast radius shrinks to the failing shard/group.
       let groups: number[];
+      const shardKey = `v${version}:s${shard}`;
       try {
         const allocator = env.SHARD_ALLOCATOR.getByName(`v${version}:s${shard}`) as unknown as DurableObjectStub<ShardAllocatorDO>;
         groups = (await (allocator as unknown as { listGroups(): Promise<number[]> }).listGroups()) ?? [];
+        groupsCache?.set(shardKey, groups);
       } catch {
         continue;
       }
@@ -508,7 +510,7 @@ export interface ReclaimSweepResult {
  * a reclaim failure has none of those fields; no new event name is
  * introduced without a catalog update.
  */
-export async function runReclaimSweep(env: GatewayEnv, nowMs: number = Date.now()): Promise<ReclaimSweepResult> {
+export async function runReclaimSweep(env: GatewayEnv, nowMs: number = Date.now(), groupsCache?: Map<string, number[]>): Promise<ReclaimSweepResult> {
   const versions = versionsForDispatcher(env);
   let groups = 0;
   let tenants = 0;
@@ -519,12 +521,17 @@ export async function runReclaimSweep(env: GatewayEnv, nowMs: number = Date.now(
     const shards = SHARD_COUNT_BY_VERSION[version] ?? 1;
     for (let shard = 0; shard < shards; shard++) {
       let groupIds: number[];
-      try {
-        const allocator = env.SHARD_ALLOCATOR.getByName(`v${version}:s${shard}`) as unknown as DurableObjectStub<ShardAllocatorDO>;
-        groupIds = (await (allocator as unknown as { listGroups(): Promise<number[]> }).listGroups()) ?? [];
-      } catch {
-        failed++;
-        continue;
+      const shardKey = `v${version}:s${shard}`;
+      if (groupsCache?.has(shardKey)) {
+        groupIds = groupsCache.get(shardKey)!;
+      } else {
+        try {
+          const allocator = env.SHARD_ALLOCATOR.getByName(`v${version}:s${shard}`) as unknown as DurableObjectStub<ShardAllocatorDO>;
+          groupIds = (await (allocator as unknown as { listGroups(): Promise<number[]> }).listGroups()) ?? [];
+        } catch {
+          failed++;
+          continue;
+        }
       }
       for (const groupId of groupIds) {
         groups++;

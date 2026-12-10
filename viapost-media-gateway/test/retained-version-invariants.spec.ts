@@ -24,7 +24,7 @@ function envWithActive(active: number): GatewayEnv {
 describe("P0-B retained version dispatcher", () => {
   it("sweeps Active + every retained version even when active is v5 (no lookback window)", () => {
     const got = versionsForDispatcher(envWithActive(5));
-    // RETAINED_DELIVERY_VERSIONS is [1,2,3]; v5 active must not drop v1.
+    // RETAINED_DELIVERY_VERSIONS is [1,2]; v5 active must not drop v1.
     expect(got).toContain(5);
     for (const v of RETAINED_DELIVERY_VERSIONS) {
       expect(got).toContain(v);

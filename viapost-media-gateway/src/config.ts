@@ -16,7 +16,7 @@ export const DEFAULT_ACTIVE_DELIVERY_VERSION = 2;
 // A version may be removed from this list ONLY after an operator has
 // verified (a) all its Grants have expired AND (b) its pending
 // settlement intents are empty — see versionsForDispatcher().
-export const RETAINED_DELIVERY_VERSIONS = [1, 2, 3] as const;
+export const RETAINED_DELIVERY_VERSIONS = [1, 2] as const;
 export const DEFAULT_MAX_GRANTS_PER_GROUP = 64;
 export const IDEMPOTENCY_INDEX_SHARDS = 32;
 

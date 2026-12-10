@@ -167,8 +167,9 @@ export default {
       // other phase still runs. Handler-level behavior is otherwise
       // byte-identical (counts, event fields, ordering drain→reclaim).
       let drained = { delivered: 0, failed: 0 };
+      const groupsCache = new Map<string, number[]>();
       try {
-        drained = await drainPendingIntents(env);
+        drained = await drainPendingIntents(env, groupsCache);
       } catch (e) {
         logError({
           event: "media.dispatcher.phase_failed",
@@ -183,7 +184,7 @@ export default {
       // (group, tenant) on the existing */5 cron (no wrangler change).
       // Contained inside runReclaimSweep: failures count, never throw.
       try {
-        await runReclaimSweep(env);
+        await runReclaimSweep(env, undefined, groupsCache);
       } catch (e) {
         logError({
           event: "media.dispatcher.phase_failed",
@@ -1456,8 +1457,8 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
  * fallback. Returns per-intent outcome; intents that fail stay pending
  * with a 60s backoff alarm re-arm in GrantGroupDO.
  */
-async function drainPendingIntents(env: GatewayEnv): Promise<{ delivered: number; failed: number }> {
-  return drainFromService(env);
+async function drainPendingIntents(env: GatewayEnv, groupsCache?: Map<string, number[]>): Promise<{ delivered: number; failed: number }> {
+  return drainFromService(env, groupsCache);
 }
 
 async function authenticate(
