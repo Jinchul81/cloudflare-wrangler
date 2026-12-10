@@ -575,6 +575,25 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
       // revocation predicate (KID selectivity — see shouldInterrupt).
       signingKeyId = verified.keyId;
     }
+    // F-04: emergency KID revocation (RevocationStoreDO) is checked at entry,
+    // for both V1 and V2, before grant lookup / Reader dispatch. The
+    // mid-stream shouldInterrupt() check alone let small objects (<1 MiB,
+    // never hitting a poll point) and HEAD requests signed under an
+    // already-revoked KID through with 200. Fail closed: revoked -> 401
+    // INVALID_GRANT (same surface as a keyring-revoked KID); a store error
+    // -> 503. Harnesses without the REVOCATION_STORE binding skip the check
+    // (pre-existing behavior for unbound envs).
+    if (env.REVOCATION_STORE) {
+      let entryKidRevoked: boolean;
+      try {
+        entryKidRevoked = await (
+          env.REVOCATION_STORE.getByName("global") as unknown as { isKeyRevoked(keyId: number): Promise<boolean> }
+        ).isKeyRevoked(signingKeyId);
+      } catch {
+        return jsonError(503, "REVOCATION_CHECK_FAILED");
+      }
+      if (entryKidRevoked) return jsonError(401, "INVALID_GRANT");
+    }
     span.setAttribute("media.delivery_version", deliveryVersion);
     const group = env.GRANT_GROUP.getByName(`v${deliveryVersion}:s${shardId}:g${groupId}`) as unknown as DurableObjectStub<GrantGroupDO>;
     const keys = lookupKeys(env);
@@ -760,6 +779,21 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
   // gate lands (do NOT wire USER_DAILY_TRANSFER_LIMIT_MB here). The
   // skeleton proves atomicity and the grant barrier; the V1 two-tier
   // quota DOs below still do the actual byte accounting.
+  // F-02: OwnerMediaDO admission (below) creates an `owner_media_active` row
+  // per GET; every post-admission exit must settle it exactly once, or the
+  // row leaks until lease expiry (false 429 CONCURRENCY_LIMIT). The stub is
+  // captured on ADMITTED; settleOwnerOnce is guarded so the finalize path
+  // and the pre-stream early-return paths cannot double-settle, and a settle
+  // failure never breaks the response.
+  let admittedOwnerStub: { settle(streamId: string, enqueuedBytes: number): Promise<unknown> } | null = null;
+  let ownerSettled = false;
+  const settleOwnerOnce = async (enqueuedBytes: number): Promise<void> => {
+    if (ownerSettled || !admittedOwnerStub || !requestId) return;
+    ownerSettled = true;
+    try {
+      await admittedOwnerStub.settle(requestId, enqueuedBytes);
+    } catch { /* ignore — settlement failure must not break the response */ }
+  };
   if (request.method === "GET") {
     let admissionInputs: AdmissionInputs;
     try {
@@ -844,6 +878,7 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
       }
       return jsonError(admissionHttpStatus, admitted.reason ?? "ADMISSION_REJECTED");
     }
+    admittedOwnerStub = ownerStub as unknown as { settle(streamId: string, enqueuedBytes: number): Promise<unknown> };
   }
 
   // Slice 254 (Slice 234 Task 5): reservation-at-admission reorder. The
@@ -911,6 +946,7 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
       if (acquiredLeaseId) {
         try { await releaseDashboardLease(env, userId, acquiredLeaseId); } catch { /* ignore */ }
       }
+      await settleOwnerOnce(0);
       const res = await reserveResult.response.clone();
       const body = await res.text();
       const headersOut = new Headers(res.headers);
@@ -927,6 +963,7 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
       if (acquiredLeaseId) {
         try { await releaseDashboardLease(env, userId, acquiredLeaseId); } catch { /* ignore */ }
       }
+      await settleOwnerOnce(0);
       return jsonError(410, "MEDIA_DELETION_FENCED");
     }
     if (claim.decision === "ALREADY_TERMINAL" || claim.decision === "NOT_FOUND") {
@@ -935,6 +972,7 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
       if (acquiredLeaseId) {
         try { await releaseDashboardLease(env, userId, acquiredLeaseId); } catch { /* ignore */ }
       }
+      await settleOwnerOnce(0);
       return jsonError(409, "RESERVATION_CONFLICT");
     }
   }
@@ -965,6 +1003,7 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
         /* ignore */
       }
     }
+    await settleOwnerOnce(0);
     throw e;
   }
   if (readerResponse.status >= 500) {
@@ -980,6 +1019,7 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
         /* ignore */
       }
     }
+    await settleOwnerOnce(0);
     return jsonError(503, "READER_UNAVAILABLE");
   }
 
@@ -1055,6 +1095,7 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
       if (acquiredLeaseId) {
         try { await releaseDashboardLease(env, userId, acquiredLeaseId); } catch { /* ignore */ }
       }
+      await settleOwnerOnce(0);
       return jsonError(502, "READER_CONTRACT_VIOLATION");
     }
   }
@@ -1071,8 +1112,11 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
   if (request.method === "GET" && readerResponse.status !== 304 && readerResponse.status !== 204 && readerResponse.status !== 412) {
     expectedBytesRef = readerResponse.headers.get("Content-Length") ?? grant.fileSizeBytes;
   } else if (reservationMade) {
+    // Metadata statuses (304/204/412): no bytes settle against quota, but the
+    // OwnerMedia admission row must still be settled (F-02) — zero bytes.
     try { await releaseBoth(env, groupRef, grant.tenantId, reservationId); } catch { /* ignore */ }
     reservationMade = false;
+    await settleOwnerOnce(0);
   }
   const headers = new Headers();
   for (const name of FORWARDED_HEADERS) {
@@ -1150,9 +1194,14 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
       const releasePromise = leaseId
         ? releaseDashboardLease(env, userId, leaseId).catch(() => undefined)
         : Promise.resolve();
+      // F-02: settle the OwnerMediaDO admission with the measured forwarded
+      // bytes so the active row does not leak until lease expiry.
+      const forwarded = Number(result.bytesForwarded);
+      const ownerSettlePromise = settleOwnerOnce(Number.isFinite(forwarded) && forwarded > 0 ? forwarded : 0);
       ctx?.waitUntil(settlePromise);
       ctx?.waitUntil(releasePromise);
-      await Promise.all([settlePromise, releasePromise]);
+      ctx?.waitUntil(ownerSettlePromise);
+      await Promise.all([settlePromise, releasePromise, ownerSettlePromise]);
     };
     // Fail-closed: heartbeat RPC error, lease expired/released, or max
     // stream duration reached ⇒ the lease is no longer guaranteed, so
@@ -1354,6 +1403,10 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
     }
   }
   // (closing: outside GRANT_AUTHENTICATE span close is handled by the outer callback return)
+  // F-02: no-body path (HEAD — never admitted, no-op; GET with a missing
+  // Reader body — admitted, settle zero bytes here since finalizeOnce
+  // never runs without a wrapped stream).
+  await settleOwnerOnce(0);
   logEvent("info", {
     event: "media.delivery.completed",
     requestId,

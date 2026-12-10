@@ -41,6 +41,21 @@ function parseRevokedKeyIds(raw: string | undefined): Set<string> {
   return new Set((raw ?? "").split(",").map((s) => s.trim()).filter(Boolean));
 }
 
+/**
+ * F-06: signing-direction KID lists (`GRANT_URL_SIGNING_REVOKED_KEY_IDS` /
+ * `GRANT_URL_SIGNING_VERIFY_ONLY_KEY_IDS`) are compared against
+ * `String(numericId)` in signingKeyring(), so a non-canonical entry such as
+ * "01" must match KID 1. ASCII-digit entries are canonicalized via
+ * `String(Number(entry))`; non-numeric entries pass through unchanged
+ * (they simply never match a numeric signing id). Backend/lookup string-id
+ * lists intentionally keep parseRevokedKeyIds semantics untouched.
+ */
+function parseCanonicalSigningKeyIds(raw: string | undefined): Set<string> {
+  return new Set(
+    [...parseRevokedKeyIds(raw)].map((s) => (/^\d+$/.test(s) ? String(Number(s)) : s)),
+  );
+}
+
 /** Backend HMAC keyring keyed by X-Viapost-Key-Id. */
 export function backendKeyring(env: {
   BACKEND_HMAC_KEYRING?: string;
@@ -120,8 +135,8 @@ export function signingKeyring(env: {
   // signToken enforces its own bound there.
   const activeId = Number.isInteger(idFromEnv) && idFromEnv >= 1 && idFromEnv <= 65535 ? idFromEnv : 1;
   const raw = env.GRANT_URL_SIGNING_KEYRING ?? env.GRANT_SIGNING_SECRET;
-  const revoked = parseRevokedKeyIds(env.GRANT_URL_SIGNING_REVOKED_KEY_IDS);
-  const verifyOnly = parseRevokedKeyIds(env.GRANT_URL_SIGNING_VERIFY_ONLY_KEY_IDS);
+  const revoked = parseCanonicalSigningKeyIds(env.GRANT_URL_SIGNING_REVOKED_KEY_IDS);
+  const verifyOnly = parseCanonicalSigningKeyIds(env.GRANT_URL_SIGNING_VERIFY_ONLY_KEY_IDS);
   const map = parseKeyring(raw, String(activeId));
   const keys: SigningKey[] = [];
   for (const [k, secret] of map) {

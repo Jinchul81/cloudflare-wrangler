@@ -175,6 +175,14 @@ const MIN_SYNC_RETRY_MS = 1_000;
 const MAX_SYNC_RETRY_MS = 3_600_000;
 
 export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
+  /** B18/F-01: isolate-scoped in-flight usage-sync guard. A DO runs in a
+   *  single isolate per id, so this prevents concurrent in-isolate syncs;
+   *  isolate eviction/crash inherently terminates any suspended fetch, so
+   *  the guard automatically recovers with zero delay on the fresh
+   *  isolate — unlike the former persistent `owner_media_flight` SQLite
+   *  row, which wedged every later sync after a mid-flight crash. */
+  private activeFlight: { date: string; revision: number } | null = null;
+
   constructor(ctx: DurableObjectState<OwnerMediaEnv>, env: OwnerMediaEnv) {
     super(ctx, env);
     this.ensureSchema();
@@ -445,11 +453,13 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
    * runs per call; there is no retry loop, scheduler, or trigger here.
    *
    * Overlap invariant: at most one attempt is in flight at a time
-   * (`owner_media_flight` token row, claimed in the same transaction as
-   * the capture and compared by (date, revision) value). A concurrent
+   * (in-memory `activeFlight` guard, claimed synchronously in the same
+   * transaction as the capture before any await — B18/F-01; isolate
+   * eviction terminates the suspended fetch and the fresh isolate's
+   * guard starts null, so crash recovery is immediate). A concurrent
    * call returns `already-in-flight` without capturing or sending. When
    * the transport resolves, the outcome is applied only if this attempt
-   * still owns the flight token AND the pending boundary still equals
+   * still owns the flight guard AND the pending boundary still equals
    * this attempt's captured (date, revision); otherwise the outcome is
    * `stale` — it advances no watermark and deletes no pending boundary,
    * so a stale result can never advance (or erase) a different capture.
@@ -471,11 +481,14 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
         const day = this.dayRow();
         return day ? this.syncedRevisionFor(day.date) : 0;
       };
-      if (this.flightRow()) return { kind: "already-in-flight", watermark: watermark() };
+      if (this.activeFlight !== null) return { kind: "already-in-flight", watermark: watermark() };
       const captured = this.captureLocked();
       if (!captured) return { kind: "no-pending", watermark: watermark() };
       const flight = { date: captured.date, revision: captured.revision };
-      this.setFlight(flight);
+      // Claimed synchronously inside this transaction, before the
+      // `await sendUsageSnapshotBatch(...)` below — a concurrent call
+      // therefore observes the guard immediately.
+      this.activeFlight = flight;
       return { kind: "start", captured, flight };
     });
     if (start.kind === "already-in-flight") return { kind: "already-in-flight", acked: 0, watermark: start.watermark };
@@ -499,37 +512,39 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
       );
     } catch {
       // The sender contract never throws for receiver/transport/config
-      // failures; this guard only ensures the flight token is released
+      // failures; this guard only ensures the flight guard is released
       // as a failed outcome if that contract is ever broken.
       outcome = { kind: "failed", status: null, code: null, retryable: true, acks: [] };
     }
 
-    return this.ctx.storage.transactionSync((): UsageBatchSyncResult => {
-      this.ensureSchema();
-      const currentFlight = this.flightRow();
-      const isMine =
-        currentFlight !== null &&
-        currentFlight.date === flight.date &&
-        currentFlight.revision === flight.revision;
-      if (isMine) this.clearFlight();
-      const watermark = this.syncedRevisionFor(captured.date);
-      if (!isMine || this.pendingRevisionFor(captured.date) !== captured.revision) {
-        return { kind: "stale", outcome, acked: 0, watermark };
-      }
-      let acked = 0;
-      if (outcome.kind === "results") {
-        for (const ack of outcome.acks) {
-          if (ack.date !== captured.date || ack.revision !== captured.revision) continue;
-          const cur = this.syncedRevisionFor(ack.date);
-          if (ack.revision > cur) {
-            this.setSyncedRevision(ack.date, ack.revision);
-            acked += 1;
+    try {
+      return this.ctx.storage.transactionSync((): UsageBatchSyncResult => {
+        this.ensureSchema();
+        const isMine = this.activeFlight === flight;
+        const watermark = this.syncedRevisionFor(captured.date);
+        if (!isMine || this.pendingRevisionFor(captured.date) !== captured.revision) {
+          return { kind: "stale", outcome, acked: 0, watermark };
+        }
+        let acked = 0;
+        if (outcome.kind === "results") {
+          for (const ack of outcome.acks) {
+            if (ack.date !== captured.date || ack.revision !== captured.revision) continue;
+            const cur = this.syncedRevisionFor(ack.date);
+            if (ack.revision > cur) {
+              this.setSyncedRevision(ack.date, ack.revision);
+              acked += 1;
+            }
           }
         }
-      }
-      this.clearPendingRevision(captured.date);
-      return { kind: "completed", outcome, acked, watermark: this.syncedRevisionFor(captured.date) };
-    });
+        this.clearPendingRevision(captured.date);
+        return { kind: "completed", outcome, acked, watermark: this.syncedRevisionFor(captured.date) };
+      });
+    } finally {
+      // Cleared on every path (completed, stale, or a throwing
+      // completion transaction); identity-checked so a newer flight is
+      // never cleared by an older attempt's finally.
+      if (this.activeFlight === flight) this.activeFlight = null;
+    }
   }
 
   /** Capture body shared by capturePendingSubmissions/syncUsageBatchOnce;
@@ -632,8 +647,11 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
   private async syncPendingUsageOnce(): Promise<void> {
     const cfg = this.usageSyncConfig();
     if (!cfg) return;
-    const pending = await this.capturePendingSubmissions();
-    if (pending.length === 0) return;
+    // B18/F-03: do NOT capturePendingSubmissions() here first — that would
+    // overwrite pending_revision to the newest revision while an earlier
+    // revision's sync is in flight, forcing its ACK to be discarded as
+    // stale. syncUsageBatchOnce() checks the flight guard first and
+    // captures inside its own transaction (no-pending when idle).
     await this.syncUsageBatchOnce({
       userId: this.ownerUserId(),
       deps: {
@@ -788,6 +806,9 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
         issuance_kid INTEGER NOT NULL,
         access_type INTEGER NOT NULL
       );
+      -- B18/F-01: legacy table, kept only so pre-existing databases open
+      -- unchanged. No longer read or written: stale rows left by a
+      -- mid-flight crash are ignored (the guard is in-memory).
       CREATE TABLE IF NOT EXISTS owner_media_flight (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         date TEXT NOT NULL,
@@ -902,26 +923,6 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
 
   private clearPendingRevision(date: string): void {
     this.rawExec("UPDATE owner_media_sync_state SET pending_revision = NULL WHERE date = ?", date);
-  }
-
-  private flightRow(): { date: string; revision: number } | null {
-    const rows = this.ctx.storage.sql.exec(
-      "SELECT date, revision FROM owner_media_flight WHERE id = 1",
-    ).toArray() as { date: string; revision: number }[];
-    const r = rows[0];
-    return r ? { date: r.date, revision: r.revision } : null;
-  }
-
-  private setFlight(flight: { date: string; revision: number }): void {
-    this.rawExec(
-      "INSERT OR REPLACE INTO owner_media_flight (id, date, revision) VALUES (1, ?, ?)",
-      flight.date,
-      flight.revision,
-    );
-  }
-
-  private clearFlight(): void {
-    this.rawExec("DELETE FROM owner_media_flight WHERE id = 1");
   }
 
   // Single-row day binding (Slice 63 characterization, preserved verbatim
