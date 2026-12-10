@@ -474,16 +474,17 @@ describe("Slice 274 Begin-vs-D-REVOKE pump leak pins", () => {
       expect(events).toHaveLength(1);
       expect(events[0].outcome).toBe("GRANT_REVOKED");
       expect(events[0].completion).toBe("REVOKED");
-      expect(events[0].bytesForwarded).toBe(String(chunk1.length));
+      const fullBytes = String(chunk1.length + chunk2.length);
+      expect(events[0].bytesForwarded).toBe(fullBytes);
       const summary = await observeSummary(result);
       expect(summary).toEqual({
         status: 200,
         receivedLength: chunk1.length,
         terminal: result.terminal,
-        revokedInterrupted: [{ outcome: "GRANT_REVOKED", completion: "REVOKED", bytesForwarded: String(chunk1.length) }],
-        usedBytes: String(chunk1.length),
+        revokedInterrupted: [{ outcome: "GRANT_REVOKED", completion: "REVOKED", bytesForwarded: fullBytes }],
+        usedBytes: fullBytes,
         reservedBytes: "0",
-        reservationRows: [{ settled_bytes: String(chunk1.length), completion: "REVOKED", released: 0 }],
+        reservationRows: [{ settled_bytes: fullBytes, completion: "REVOKED", released: 0 }],
       });
     },
     60_000,

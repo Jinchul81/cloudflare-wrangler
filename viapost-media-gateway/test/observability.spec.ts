@@ -96,7 +96,7 @@ describe("K-05: media.stream.forward span lifecycle", () => {
     const finalized: string[] = [];
     const wrapped = wrapStream(
       stream,
-      (r) => finalized.push(r.completion),
+      (r) => { finalized.push(r.completion); },
       undefined,
       { streamSpan: null },
     );

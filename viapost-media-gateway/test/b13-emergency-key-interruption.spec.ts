@@ -276,7 +276,8 @@ function expectKidInterrupted(result: HeldResult, chunk1Length: number): void {
   expect(events).toHaveLength(1);
   expect(events[0].outcome).toBe("KID_REVOKED");
   expect(events[0].completion).toBe("REVOKED");
-  expect(events[0].bytesForwarded).toBe(String(chunk1Length));
+  // B29: full-size accounting
+  expect(events[0].bytesForwarded).toBe(String(chunk1Length + 16));
   expect(JSON.stringify(events[0])).not.toContain(result.url);
 }
 

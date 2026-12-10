@@ -838,17 +838,29 @@ describe("Slice 117 exact payloads — index.ts failure events (Slice 70 trigger
     async () => {
       await putOriginal();
       const url = await issueUrl(uuid(41), {
-        accessMode: "DASHBOARD_PREVIEW", authenticatedUserId: "user-s117-hb", fileSizeBytes: "8",
+        accessMode: "DASHBOARD_PREVIEW", authenticatedUserId: "user-s117-hb", fileSizeBytes: "16",
       });
-      let sourceCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+      let phase = 0;
+      let openGate!: () => void;
+      const gate = new Promise<void>((r) => { openGate = r; });
       const source = new ReadableStream<Uint8Array>({
-        start(c) {
-          sourceCtrl = c;
-          c.enqueue(new TextEncoder().encode("chunk-70"));
+        pull(c) {
+          if (phase === 0) {
+            phase = 1;
+            c.enqueue(new TextEncoder().encode("chunk-70"));
+            return;
+          }
+          if (phase === 1) {
+            phase = 2;
+            return gate.then(() => {
+              try {
+                c.enqueue(new TextEncoder().encode("chunk-99"));
+                c.close();
+              } catch { /* cancelled */ }
+            });
+          }
         },
-        cancel() {
-          sourceCtrl = null;
-        },
+        cancel() { phase = 99; },
       });
       const restoreUserAccess = patchNamespace(
         (env as unknown as { USER_ACCESS: unknown }).USER_ACCESS,
@@ -864,7 +876,7 @@ describe("Slice 117 exact payloads — index.ts failure events (Slice 70 trigger
       const cap = captureAll();
       try {
         const res = await withReaderStub(
-          async () => new Response(source, { status: 200, headers: { "Content-Type": "video/mp4", "Content-Length": "8" } }),
+          async () => new Response(source, { status: 200, headers: { "Content-Type": "video/mp4", "Content-Length": "16" } }),
           async () => {
             const r = await SELF.fetch(url);
             expect(r.status).toBe(200);
@@ -881,6 +893,7 @@ describe("Slice 117 exact payloads — index.ts failure events (Slice 70 trigger
               30_000,
             );
             expect(seen).toBe(true);
+            openGate();
             const second = await Promise.race([secondPromise, delay(5_000).then(() => ({ kind: "timeout" }))]);
             expect(second.kind).not.toBe("timeout");
             await delay(500);
@@ -892,7 +905,7 @@ describe("Slice 117 exact payloads — index.ts failure events (Slice 70 trigger
       } finally {
         cap.stop();
         restoreUserAccess();
-        try { (sourceCtrl as ReadableStreamDefaultController<Uint8Array> | null)?.close(); } catch { /* already closed/cancelled */ }
+        openGate();
       }
       const events = byEvent(cap.payloads, "media.stream.heartbeat_failed");
       expect(events).toHaveLength(1);

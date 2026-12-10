@@ -68,9 +68,9 @@ describe("wrapStream — lease release at stream termination", () => {
 
   it("same reservationId across EOF and cancel finalization paths is NOT required — fresh ID per stream", async () => {
     const ids: string[] = [];
-    const a = wrapStream(makeSource(["x"]), (r) => ids.push(r.reservationId));
+    const a = wrapStream(makeSource(["x"]), (r) => { ids.push(r.reservationId); });
     await new Response(a.stream).text();
-    const b = wrapStream(makeSource(["y"]), (r) => ids.push(r.reservationId));
+    const b = wrapStream(makeSource(["y"]), (r) => { ids.push(r.reservationId); });
     await new Response(b.stream).text();
     expect(ids[0]).toBeTruthy();
     expect(ids[0]).not.toBe(ids[1]);
@@ -663,5 +663,205 @@ describe("wrapStream — B28 pull-based backpressure (O(1) memory)", () => {
     expect(state.upstreamCancelled).toBe(true);
     expect(onFinalize).toHaveBeenCalledTimes(1);
     expect(onFinalize.mock.calls[0][0].completion).toBe("CANCELLED");
+  });
+});
+
+// ---------------------------------------------------------------------
+// B29: C++ Zero-Copy FixedLengthStream pipeTo — pure C++ passthrough
+// (`upstream.pipeTo(fixed.writable, { signal })`, no JS byte-copying),
+// timer-based mid-stream revocation polling, and full-size accounting
+// on ALL completions (daily quota is 50 GB/day abuse prevention, not
+// billing — so CANCELLED/REVOKED settle String(fixedLength)).
+// ---------------------------------------------------------------------
+describe("wrapStream — B29 C++ Zero-Copy FixedLengthStream pipeTo", () => {
+  async function waitForFinalize(onFinalize: { mock: { calls: unknown[][] } }, tries = 50) {
+    for (let i = 0; i < tries && onFinalize.mock.calls.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+
+  // Source that enqueues chunk1 immediately, then (optionally after a
+  // delay) chunk2, then holds open. cancel() flips upstreamCancelled.
+  function makeStalledSource(opts: {
+    state: { upstreamCancelled: boolean };
+    chunk1?: string;
+    chunk2?: string;
+    chunk2DelayMs?: number;
+    closeAfterChunk2?: boolean;
+  }): ReadableStream<Uint8Array> {
+    const { state, chunk1 = "hello", chunk2, chunk2DelayMs = 0, closeAfterChunk2 = false } = opts;
+    let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let cancelled = false;
+    return new ReadableStream<Uint8Array>({
+      start(c) {
+        ctrl = c;
+        c.enqueue(new TextEncoder().encode(chunk1));
+        if (chunk2 !== undefined) {
+          setTimeout(() => {
+            if (cancelled) return;
+            try {
+              ctrl!.enqueue(new TextEncoder().encode(chunk2));
+              if (closeAfterChunk2) ctrl!.close();
+            } catch { /* cancelled */ }
+          }, chunk2DelayMs);
+        }
+      },
+      cancel() {
+        cancelled = true;
+        state.upstreamCancelled = true;
+      },
+    });
+  }
+
+  // Continuous pull-based source: pipeTo cancel/abort propagation is
+  // observed at the next write cycle, so a continuously-producing
+  // source is required to pin cancel propagation in workerd (a
+  // held-open stalled source does not surface the cancel).
+  function makePullSource(state: { upstreamCancelled: boolean }): ReadableStream<Uint8Array> {
+    return new ReadableStream<Uint8Array>(
+      {
+        pull(c) { c.enqueue(new TextEncoder().encode("hello")); },
+        cancel() { state.upstreamCancelled = true; },
+      },
+      { highWaterMark: 0 },
+    );
+  }
+
+  it("a. normal transfer: exact bytes, COMPLETED, full-size bytesForwarded", async () => {
+    const onFinalize = vi.fn();
+    const { stream } = wrapStream(makeSource(["hello", "world"]), onFinalize, undefined, { fixedLength: 10 });
+    const text = await new Response(stream).text();
+    expect(text).toBe("helloworld");
+    await waitForFinalize(onFinalize);
+    expect(onFinalize).toHaveBeenCalledTimes(1);
+    expect(onFinalize.mock.calls[0][0].completion).toBe("COMPLETED");
+    expect(onFinalize.mock.calls[0][0].bytesForwarded).toBe("10");
+  });
+
+  it("b. fast transfer completes before pollMs -> shouldInterrupt called 0 times (zero wasted DO RPCs)", async () => {
+    const shouldInterrupt = vi.fn(async () => null);
+    const onFinalize = vi.fn();
+    const { stream } = wrapStream(makeSource(["hello", "world"]), onFinalize, undefined, {
+      fixedLength: 10,
+      pollMs: 5000,
+      shouldInterrupt: shouldInterrupt as never,
+    });
+    const text = await new Response(stream).text();
+    expect(text).toBe("helloworld");
+    await waitForFinalize(onFinalize);
+    expect(shouldInterrupt).toHaveBeenCalledTimes(0);
+    expect(onFinalize).toHaveBeenCalledTimes(1);
+    expect(onFinalize.mock.calls[0][0].completion).toBe("COMPLETED");
+    expect(onFinalize.mock.calls[0][0].bytesForwarded).toBe("10");
+  });
+
+  it("c. early consumer cancel -> propagates to upstream, finalizes ONCE CANCELLED with full-size bytesForwarded", async () => {
+    const state = { upstreamCancelled: false };
+    const onFinalize = vi.fn();
+    const src = makePullSource(state);
+    const { stream } = wrapStream(src, onFinalize, undefined, { fixedLength: 100000 });
+    const reader = stream.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(new TextDecoder().decode(first.value)).toBe("hello");
+    await reader.cancel();
+    await waitForFinalize(onFinalize);
+    // Brief wait for cancel propagation through pipeTo.
+    for (let i = 0; i < 50 && !state.upstreamCancelled; i++) await new Promise((r) => setTimeout(r, 10));
+    expect(state.upstreamCancelled).toBe(true);
+    expect(onFinalize).toHaveBeenCalledTimes(1);
+    expect(onFinalize.mock.calls[0][0].completion).toBe("CANCELLED");
+    // B29 full-size accounting: cancel settles the full fixed length.
+    expect(onFinalize.mock.calls[0][0].bytesForwarded).toBe("100000");
+  });
+
+  it("d. mid-stream timer-based shouldInterrupt GRANT_REVOKED -> aborts via AbortSignal (chunk2 NOT delivered), 1 revoked event, ONCE REVOKED full-size", async () => {
+    const payloads: Record<string, unknown>[] = [];
+    const spies = (["log", "warn", "error"] as const).map((m) =>
+      vi.spyOn(console, m).mockImplementation((...args: unknown[]) => {
+        for (const a of args) if (a && typeof a === "object") payloads.push(a as Record<string, unknown>);
+      }),
+    );
+    try {
+      const state = { upstreamCancelled: false };
+      const onFinalize = vi.fn();
+      const shouldInterrupt = vi.fn(async () => "GRANT_REVOKED" as const);
+      const src = makeStalledSource({ state, chunk1: "aaaaaa", chunk2: "bbbbbb", chunk2DelayMs: 100 });
+      const { stream } = wrapStream(src, onFinalize, undefined, {
+        reservationId: "b29-revoked",
+        fixedLength: 12,
+        pollMs: 20,
+        shouldInterrupt: shouldInterrupt as never,
+        accessMode: "PROVIDER_FETCH",
+        tenantRef: "tenant-b29",
+        providerId: "provider-b29",
+      });
+      const reader = stream.getReader();
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+      expect(new TextDecoder().decode(first.value)).toBe("aaaaaa");
+      // Timer poll (20ms) fires well before chunk2 (100ms): abort via
+      // AbortSignal interrupts the C++ pipe; chunk2 must NOT arrive.
+      const second = await reader.read().catch(() => null);
+      expect(second === null || second.done || new TextDecoder().decode(second.value) !== "bbbbbb").toBe(true);
+      await waitForFinalize(onFinalize);
+      expect(shouldInterrupt).toHaveBeenCalled();
+      expect(onFinalize).toHaveBeenCalledTimes(1);
+      expect(onFinalize.mock.calls[0][0].completion).toBe("REVOKED");
+      // B29 full-size accounting on REVOKED.
+      expect(onFinalize.mock.calls[0][0].bytesForwarded).toBe("12");
+      const events = payloads.filter((p) => p.event === "media.delivery.revoked_interrupted");
+      expect(events).toHaveLength(1);
+      expect(events[0].outcome).toBe("GRANT_REVOKED");
+      expect(events[0].completion).toBe("REVOKED");
+      expect(events[0].bytesForwarded).toBe("12");
+      expect(events[0].reservationId).toBe("b29-revoked");
+    } finally {
+      spies.forEach((s) => s.mockRestore());
+    }
+  });
+
+  it("e. zero-byte stream (fixedLength: 0) -> completes COMPLETED with bytesForwarded === '0'", async () => {
+    const onFinalize = vi.fn();
+    const src = makeStalledSource({ state: { upstreamCancelled: false }, chunk1: "" });
+    // Empty chunk enqueued then close immediately via a dedicated source.
+    const empty = new ReadableStream<Uint8Array>({
+      start(c) { c.close(); },
+    });
+    void src;
+    const { stream } = wrapStream(empty, onFinalize, undefined, { fixedLength: 0 });
+    const buf = await new Response(stream).arrayBuffer();
+    expect(buf.byteLength).toBe(0);
+    await waitForFinalize(onFinalize);
+    expect(onFinalize).toHaveBeenCalledTimes(1);
+    expect(onFinalize.mock.calls[0][0].completion).toBe("COMPLETED");
+    expect(onFinalize.mock.calls[0][0].bytesForwarded).toBe("0");
+  });
+
+  it("f. cancelUpstream(new Error('heartbeat-failed')) -> aborts via AbortSignal, ONCE CANCELLED full-size", async () => {
+    const state = { upstreamCancelled: false };
+    const onFinalize = vi.fn();
+    const src = makePullSource(state);
+    const { stream, cancelUpstream } = wrapStream(src, onFinalize, undefined, { fixedLength: 100000 });
+    const reader = stream.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    cancelUpstream(new Error("heartbeat-failed"));
+    // Drive the aborted pipe with a raced read (never await unbounded:
+    // a queued chunk may surface before the abort error propagates).
+    await Promise.race([
+      reader.read().catch(() => null),
+      new Promise((r) => setTimeout(r, 300)),
+    ]);
+    await waitForFinalize(onFinalize);
+    for (let i = 0; i < 50 && !state.upstreamCancelled; i++) await new Promise((r) => setTimeout(r, 10));
+    expect(onFinalize).toHaveBeenCalledTimes(1);
+    expect(onFinalize.mock.calls[0][0].completion).toBe("CANCELLED");
+    // B29 full-size accounting on CANCELLED.
+    expect(onFinalize.mock.calls[0][0].bytesForwarded).toBe("100000");
+    expect(state.upstreamCancelled).toBe(true);
+    // Duplicate cancel is a no-op.
+    cancelUpstream(new Error("again"));
+    expect(onFinalize).toHaveBeenCalledTimes(1);
   });
 });

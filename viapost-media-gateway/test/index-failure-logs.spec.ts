@@ -230,27 +230,36 @@ describe("Slice 70 index.ts failure logs — heartbeat catch", () => {
       const url = await issueUrl("d7000000-e29b-41d4-a716-446655440702", {
         accessMode: "DASHBOARD_PREVIEW",
         authenticatedUserId: "user-s70-hb",
-        fileSizeBytes: "8",
+        fileSizeBytes: "16",
       });
-      // Never-ending Reader stream: one 8-byte chunk (== Content-Length
-      // / byte cap, so no cap overshoot), then stays open until cancelled.
-      let sourceCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+      let phase = 0;
+      let openGate!: () => void;
+      const gate = new Promise<void>((r) => { openGate = r; });
       const source = new ReadableStream<Uint8Array>({
-        start(c) {
-          sourceCtrl = c;
-          c.enqueue(new TextEncoder().encode("chunk-70"));
-          // intentionally never closed: pump waits on the next read
+        pull(c) {
+          if (phase === 0) {
+            phase = 1;
+            c.enqueue(new TextEncoder().encode("chunk-70"));
+            return;
+          }
+          if (phase === 1) {
+            phase = 2;
+            return gate.then(() => {
+              try {
+                c.enqueue(new TextEncoder().encode("chunk-99"));
+                c.close();
+              } catch { /* cancelled */ }
+            });
+          }
         },
-        cancel() {
-          sourceCtrl = null;
-        },
+        cancel() { phase = 99; },
       });
       const reader = (env as unknown as { MEDIA_READER: { fetch: unknown } }).MEDIA_READER;
       const originalFetch = reader.fetch;
       (reader as Record<string, unknown>).fetch = async () =>
         new Response(source, {
           status: 200,
-          headers: { "Content-Type": "video/mp4", "Content-Length": "8" },
+          headers: { "Content-Type": "video/mp4", "Content-Length": "16" },
         });
       // Wrap USER_ACCESS: real session/lease/release legs, throwing heartbeat.
       const restoreUserAccess = patchNamespace(
@@ -288,6 +297,7 @@ describe("Slice 70 index.ts failure logs — heartbeat catch", () => {
           30_000,
         );
         expect(seen).toBe(true);
+        openGate();
         const second = await Promise.race([
           secondPromise,
           delay(5_000).then(() => ({ kind: "timeout" })),
@@ -301,7 +311,7 @@ describe("Slice 70 index.ts failure logs — heartbeat catch", () => {
         cap.stop();
         restoreUserAccess();
         (reader as Record<string, unknown>).fetch = originalFetch;
-        try { (sourceCtrl as ReadableStreamDefaultController<Uint8Array> | null)?.close(); } catch { /* already closed/cancelled */ }
+        openGate();
       }
       // Behaviour unchanged: fail-closed cancellation settles the
       // pending read (error/done — never a timeout, never more bytes).

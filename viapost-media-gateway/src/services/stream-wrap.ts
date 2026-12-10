@@ -71,7 +71,7 @@ type StreamForwardSpan = {
 
 export function wrapStream(
   upstream: ReadableStream<Uint8Array>,
-  onFinalize: (result: StreamFinalizeResult) => void,
+  onFinalize: (result: StreamFinalizeResult) => void | Promise<unknown>,
   onUpstreamCancel?: (reason: unknown) => void,
   opts: {
     reservationId?: string;
@@ -105,6 +105,21 @@ export function wrapStream(
     accessMode?: string;
     tenantRef?: string;
     providerId?: string;
+    /**
+     * B29: when a valid non-negative safe integer (and FixedLengthStream
+     * exists), pure C++ Zero-Copy passthrough via
+     * `upstream.pipeTo(fixed.writable, { signal: abortController.signal })`
+     * — no JS byte-copying. Mid-stream revocation is timer-based
+     * (`shouldInterrupt` polled every `pollMs`, cleared on settle;
+     * fast transfers completing before `pollMs` incur 0 polls) and a
+     * non-null reason aborts the pipe with `Error("REVOKED")`.
+     * Full-size accounting on ALL completions (COMPLETED / CANCELLED /
+     * REVOKED / UPSTREAM_ERROR): `bytesForwarded = String(fixedLength)`
+     * (daily quota is 50 GB/day abuse prevention, not billing).
+     */
+    fixedLength?: number;
+    /** Registers the internal pump promise with ExecutionContext.waitUntil. */
+    waitUntil?: (p: Promise<unknown>) => void;
   } = {},
 ): {
   stream: ReadableStream<Uint8Array>;
@@ -121,7 +136,15 @@ export function wrapStream(
   const nowFn = opts.now ?? Date.now;
   let bytesSinceLastCheck = 0;
   let lastCheckAt = nowFn();
-  const reader = upstream.getReader();
+  const fixedLength = opts.fixedLength;
+  const useFixedLength =
+    fixedLength !== undefined &&
+    Number.isSafeInteger(fixedLength) &&
+    fixedLength >= 0 &&
+    typeof FixedLengthStream === "function";
+  // Null at runtime on the fixed path (C++ pipeTo there, no reader);
+  // fallback path always has a real reader.
+  const reader = (useFixedLength ? null : upstream.getReader()) as ReadableStreamDefaultReader<Uint8Array>;
   const controller = {
     finalized: false,
     cancelCalled: false,
@@ -148,6 +171,94 @@ export function wrapStream(
     },
     ctrl: null as ReadableStreamDefaultController<Uint8Array> | null,
   };
+  // ------------------------------------------------------------------
+  // B29: C++ Zero-Copy passthrough. `upstream.pipeTo(fixed.writable,
+  // { signal })` runs entirely in C++ — no JS byte-copying, ~0 ms JS
+  // CPU for fast transfers. Mid-stream revocation is timer-based
+  // (recursive setTimeout(pollMs), cleared on settle); a non-null
+  // reason aborts the pipe via AbortController. Full-size accounting
+  // on ALL completions: bytesForwarded = String(fixedLength) (daily
+  // quota is 50 GB/day abuse prevention, not billing).
+  // ------------------------------------------------------------------
+  if (useFixedLength) {
+    const fixed = new FixedLengthStream(fixedLength!);
+    const abortController = new AbortController();
+    const fullBytes = String(fixedLength!);
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let interruptedCompletion: StreamCompletion | null = null;
+    const clearPollTimer = () => {
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    };
+    let resolveDone!: () => void;
+    const donePromise = new Promise<void>((r) => { resolveDone = r; });
+    const finalizeZeroCopy = (completion: StreamCompletion) => {
+      if (controller.finalized) return;
+      controller.finalized = true;
+      clearPollTimer();
+      try { streamSpan?.end(); } catch { /* ignore */ }
+      const res = onFinalize({
+        reservationId,
+        bytesForwarded: fullBytes,
+        completion,
+      });
+      Promise.resolve(res).finally(() => resolveDone()).catch(() => undefined);
+    };
+    const schedulePoll = () => {
+      if (!shouldInterrupt || controller.finalized) return;
+      pollTimer = setTimeout(async () => {
+        pollTimer = null;
+        if (controller.finalized) return;
+        let reason: RevocationInterruptReason | null;
+        try {
+          reason = await shouldInterrupt();
+        } catch {
+          reason = "REVALIDATION_UNAVAILABLE";
+        }
+        if (controller.finalized) return;
+        if (reason !== null) {
+          logEvent("error", {
+            event: "media.delivery.revoked_interrupted",
+            outcome: reason,
+            completion: "REVOKED",
+            reservationId,
+            bytesForwarded: fullBytes,
+            accessMode: opts.accessMode,
+            tenantRef: opts.tenantRef,
+            providerId: opts.providerId,
+          });
+          interruptedCompletion = "REVOKED";
+          finalizeZeroCopy("REVOKED");
+          abortController.abort(new Error("REVOKED"));
+          return;
+        }
+        schedulePoll();
+      }, pollMs);
+    };
+    schedulePoll();
+    const cancelUpstreamZeroCopy = (reason: unknown) => {
+      if (controller.cancelCalled) return;
+      controller.cancelCalled = true;
+      if (onUpstreamCancel) onUpstreamCancel(reason);
+      interruptedCompletion = "CANCELLED";
+      finalizeZeroCopy("CANCELLED");
+      const err = reason instanceof Error ? reason : new Error(String(reason ?? "CANCELLED"));
+      abortController.abort(err);
+    };
+    upstream
+      .pipeTo(fixed.writable, { signal: abortController.signal })
+      .then(() => { finalizeZeroCopy("COMPLETED"); }, () => { finalizeZeroCopy(interruptedCompletion ?? "CANCELLED"); })
+      .catch(() => undefined);
+    opts.waitUntil?.(donePromise);
+    return {
+      stream: fixed.readable,
+      cancelUpstream: cancelUpstreamZeroCopy,
+      bytesForwardedSoFar: () => fullBytes,
+      byteTracker: { bytesForwarded: fullBytes },
+    };
+  }
   const cancelUpstream = (reason: unknown) => {
     if (controller.cancelCalled) return;
     controller.cancelCalled = true;

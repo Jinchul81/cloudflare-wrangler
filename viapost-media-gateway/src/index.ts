@@ -1379,9 +1379,28 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
           return failedCheck();
         }
       };
+      // B27/B29: Cloudflare ignores a manual Content-Length on a Response
+      // backed by a generic ReadableStream (falls back to chunked). A
+      // FixedLengthStream body preserves Content-Length. Only 200/206
+      // with a parseable non-negative safe-integer length take this path;
+      // wrapStream zero-copies via C++
+      // `upstream.pipeTo(fixed.writable, { signal })`, so
+      // wrapped.stream IS fixed.readable with full-size accounting.
+      let fixedLen: number | null = null;
+      if ((readerResponse.status === 200 || readerResponse.status === 206) && typeof FixedLengthStream === "function") {
+        const clRaw = readerResponse.headers.get("Content-Length")?.trim() ?? null;
+        if (clRaw !== null && /^\d+$/.test(clRaw)) {
+          const parsed = Number(clRaw);
+          if (Number.isSafeInteger(parsed) && parsed >= 0) fixedLen = parsed;
+        }
+      }
       const wrapped = wrapStream(
         rawBody,
-        (result) => void finalizeOnce(result).catch(() => undefined),
+        (result) => {
+          const p = finalizeOnce(result).catch(() => undefined);
+          ctx?.waitUntil(p);
+          return p;
+        },
         undefined,
         {
           reservationId, byteCap: expectedBytesRef ?? grant.fileSizeBytes, streamSpan,
@@ -1391,26 +1410,11 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
           accessMode: grant.accessMode,
           tenantRef: grant.tenantId || undefined,
           providerId: providerIdFor(grant),
+          fixedLength: fixedLen ?? undefined,
+          waitUntil: ctx ? (p) => ctx.waitUntil(p) : undefined,
         },
       );
       cancelUpstream = wrapped.cancelUpstream;
-      // B27: Cloudflare ignores a manual Content-Length on a Response
-      // backed by a generic ReadableStream (falls back to chunked). A
-      // FixedLengthStream body preserves Content-Length. Only 200/206
-      // with a parseable non-negative safe-integer length take this path;
-      // everything else keeps the plain wrapped stream unchanged.
-      if ((readerResponse.status === 200 || readerResponse.status === 206) && typeof FixedLengthStream === "function") {
-        const clRaw = readerResponse.headers.get("Content-Length")?.trim() ?? null;
-        if (clRaw !== null && /^\d+$/.test(clRaw)) {
-          const fixedLen = Number(clRaw);
-          if (Number.isSafeInteger(fixedLen) && fixedLen >= 0) {
-            const fixed = new FixedLengthStream(fixedLen);
-            const pipePromise = wrapped.stream.pipeTo(fixed.writable).catch(() => undefined);
-            ctx?.waitUntil(pipePromise);
-            return new Response(fixed.readable, { status: readerResponse.status, headers });
-          }
-        }
-      }
       return new Response(wrapped.stream, { status: readerResponse.status, headers });
     } catch {
       void finalizeOnce({ reservationId: reservationMade ? reservationId : "unreserved", bytesForwarded: "0", completion: "UNCERTAIN" }).catch(() => undefined);

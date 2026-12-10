@@ -1,7 +1,7 @@
 // B19: F-02 handlePublic OwnerMediaDO settle leak, F-04 REVOCATION_STORE
 // entry check at handlePublic, F-06 non-canonical KID keyring entries.
 import { describe, it, expect, beforeAll, afterEach } from "vitest";
-import { env, SELF, createExecutionContext } from "cloudflare:test";
+import { env, SELF, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import worker from "../src/index";
 import type { GatewayEnv } from "../src/config";
 import { signingKeyring } from "../src/crypto/keyring";
@@ -81,9 +81,11 @@ describe("B19 F-02: handlePublic settles OwnerMediaDO admission after completed 
     });
     const caps = { MAX_DASHBOARD_STREAMS_PER_MEDIA: "1", MAX_DASHBOARD_STREAMS_PER_USER: "1" };
     for (let i = 0; i < 3; i++) {
-      const res = await fetchWithEnv(new Request(url), caps);
+      const ctx = createExecutionContext();
+      const res = await worker.fetch(new Request(url), { ...env, ...caps } as unknown as GatewayEnv, ctx);
       expect(res.status).toBe(200);
       expect(new Uint8Array(await res.arrayBuffer())).toEqual(BODY);
+      await waitOnExecutionContext(ctx);
     }
     const owner = (env as unknown as { OWNER_MEDIA: { getByName(n: string): { snapshot(): Promise<{ activeRows: number }> } } })
       .OWNER_MEDIA.getByName(`grant:${uuid}:owner`);
