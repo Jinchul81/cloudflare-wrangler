@@ -82,6 +82,8 @@ export interface AllocationResult {
   groupId: number;
   url?: string;
   error?: string;
+  /** B3: machine reason carried inside a RENEWAL_REFUSED conflict envelope. */
+  errorReason?: string;
 }
 
 // --- P0-20 D-R2 deletion drain (Slice 234) ---

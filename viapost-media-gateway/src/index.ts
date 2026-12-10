@@ -310,8 +310,8 @@ async function handleGrantPost(request: Request, env: GatewayEnv, requestId: str
     return issueGrant(env, grant);
   });
   if (result.status === "CONFLICT") {
-    logEvent("warn", { event: "media.grant.conflict", status: 409, outcome: "IDEMPOTENCY_KEY_MISMATCH", durationMs: Date.now() - startedAt });
-    return jsonInternalError(409, result.error ?? "IDEMPOTENCY_KEY_MISMATCH", requestId);
+    logEvent("warn", { event: "media.grant.conflict", status: 409, outcome: result.error ?? "IDEMPOTENCY_KEY_MISMATCH", durationMs: Date.now() - startedAt });
+    return jsonInternalError(409, result.error ?? "IDEMPOTENCY_KEY_MISMATCH", requestId, undefined, result.errorReason);
   }
   logEvent("info", {
     event: "media.grant.issued",

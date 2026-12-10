@@ -55,6 +55,7 @@ const INTERNAL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   GRANT_TTL_TOO_LONG: "The grant TTL is too long.",
   CONFIG_ERROR: "The gateway is not configured correctly.",
   MEDIA_DELETION_FENCED: "The media resource has been deleted.",
+  RENEWAL_REFUSED: "The grant renewal was refused.",
   GRANT_PREVIOUSLY_FAILED: "The grant previously failed.",
   INVALID_DELETION: "The deletion request is invalid.",
   INVALID_DELETE_ATTESTATION: "The delete attestation is invalid.",
@@ -88,11 +89,12 @@ export function internalRetryable(status: number): boolean {
   return status === 429 || status === 500 || status === 503;
 }
 
-export function jsonInternalError(status: number, code: string, requestId: string, headers?: HeadersInit): Response {
+export function jsonInternalError(status: number, code: string, requestId: string, headers?: HeadersInit, reason?: string): Response {
   return new Response(
     JSON.stringify({
       error: {
         code,
+        ...(reason ? { reason } : {}),
         message: internalErrorMessage(status, code),
         requestId,
         retryable: internalRetryable(status),

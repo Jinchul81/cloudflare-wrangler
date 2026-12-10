@@ -174,9 +174,11 @@ type CompletedRow = { deliveryVersion: number | null; shardId: number | null; gr
  * later expiry (renewal threshold reached or naturally expired), extend the
  * stored GrantGroup expiry in place — same grantId, same URL bytes, same
  * issuanceKid, no fresh signing — then keep the idempotency row's expiry
- * clock aligned. Refusals (fence, revoked-family, unusable/removed issuance
- * KID, non-later expiry) leave the stored result untouched and preserve the
- * existing V1 replay/admission behavior. A VERIFY_ONLY-retained issuance
+ * clock aligned. B3: on an actual renewal attempt (later expiry), refusals
+ * (fence, revoked-family, unusable/removed issuance KID) fail closed with a
+ * 409 RENEWAL_REFUSED conflict; a non-later expiry is an idempotent replay
+ * and leaves the stored result untouched (existing V1 behavior). A
+ * VERIFY_ONLY-retained issuance
  * KID is eligible precisely because renewal never signs.
  */
 async function renewCompleted(
@@ -195,13 +197,31 @@ async function renewCompleted(
   };
   const stored = await stub.resolveGrant(fingerprint);
   if (!stored) return completed;
+  // B3: only a later expiry is a renewal attempt. Same/earlier expiry is a
+  // normal idempotent replay and keeps the legacy V1 behavior (stored URL,
+  // 200) even when the grant would be ineligible for renewal.
+  const isRenewalAttempt =
+    Number.isFinite(Date.parse(newExpiresAt)) && (!stored.expiresAt || Date.parse(newExpiresAt) > Date.parse(stored.expiresAt));
+  const refused = (reason: "FENCED" | "NOT_ELIGIBLE" | "UNRETAINED_KID"): AllocationResult => ({
+    status: "CONFLICT",
+    deliveryVersion: row.deliveryVersion ?? 0,
+    shardId: row.shardId ?? 0,
+    groupId: row.groupId ?? 0,
+    error: "RENEWAL_REFUSED",
+    errorReason: reason,
+  });
   if (stored.issuanceKid !== undefined && !signingKeyring(env).some((k) => k.id === stored.issuanceKid)) {
-    return completed; // issuance KID unusable/removed: refuse renewal without replacement
+    // issuance KID unusable/removed: refuse renewal without replacement
+    return isRenewalAttempt ? refused("UNRETAINED_KID") : completed;
   }
   const renewed = await stub.renewGrant(fingerprint, newExpiresAt);
   if (renewed.status === "RENEWED") {
     // renewExpiry is sync in the DO; tolerate stub shapes without it.
     await (index as unknown as { renewExpiry(f: string, ms: number): Promise<void> | void }).renewExpiry(fingerprint, Date.parse(newExpiresAt));
+    return completed;
+  }
+  if (isRenewalAttempt && (renewed.status === "FENCED" || renewed.status === "NOT_ELIGIBLE")) {
+    return refused(renewed.status);
   }
   return completed;
 }
