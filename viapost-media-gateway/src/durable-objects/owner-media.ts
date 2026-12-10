@@ -156,8 +156,26 @@ interface ActiveRow {
   maxDeadlineMs: number;
 }
 
-export class OwnerMediaDO extends DurableObject<never> {
-  constructor(ctx: DurableObjectState<never>, env: never) {
+/** B10: usage-batch sync env read by alarm(). All keys optional: when the
+ *  batch URL or keyring is absent the alarm-side sync is a safe no-op.
+ *  `MEDIA_USAGE_BATCH_HMAC_KEYRING` is the secret name the sender asserts
+ *  (usage-batch-service.ts); it accepts the keyring.ts JSON-map or
+ *  single-secret forms, with `MEDIA_USAGE_BATCH_KEY_ID` selecting the key
+ *  (default: first map entry / "1"). */
+export interface OwnerMediaEnv {
+  BACKEND_USAGE_BATCH_URL?: string;
+  MEDIA_USAGE_BATCH_HMAC_KEYRING?: string;
+  MEDIA_USAGE_BATCH_KEY_ID?: string;
+  VIAPOST_MEDIA_ENVIRONMENT?: string;
+  USAGE_SYNC_BATCH_DELAY_SECONDS?: string;
+}
+
+const DEFAULT_SYNC_RETRY_MS = 60_000;
+const MIN_SYNC_RETRY_MS = 1_000;
+const MAX_SYNC_RETRY_MS = 3_600_000;
+
+export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
+  constructor(ctx: DurableObjectState<OwnerMediaEnv>, env: OwnerMediaEnv) {
     super(ctx, env);
     this.ensureSchema();
   }
@@ -199,7 +217,7 @@ export class OwnerMediaDO extends DurableObject<never> {
   }
 
   async admit(args: AdmitArgs): Promise<AdmissionResult> {
-    return this.ctx.storage.transactionSync(() => {
+    const result = this.ctx.storage.transactionSync((): AdmissionResult => {
       this.ensureSchema();
       // Replay precedence (P0-10-R07, P0-09-R01): the settled-marker check
       // precedes any new reservation — a replayed reserve for a settled
@@ -296,6 +314,8 @@ export class OwnerMediaDO extends DurableObject<never> {
         usageRevision: day.revision,
       } as AdmissionResult;
     });
+    if (result.status === "ADMITTED") await this.seedAlarm();
+    return result;
   }
 
   /**
@@ -307,7 +327,7 @@ export class OwnerMediaDO extends DurableObject<never> {
    * settlement itself does not depend on it (measured bytes only).
    */
   async settle(streamId: string, enqueuedBytes: number, nowMs?: number): Promise<{ status: "SETTLED" | "ALREADY_SETTLED"; deliveredBytes?: number }> {
-    return this.ctx.storage.transactionSync(() => {
+    const result = this.ctx.storage.transactionSync((): { status: "SETTLED" | "ALREADY_SETTLED"; deliveredBytes?: number } => {
       this.ensureSchema();
       // Controlled clock (P0-10-T04): accepted for timeline tests;
       // settlement itself does not depend on it (measured bytes only).
@@ -328,6 +348,9 @@ export class OwnerMediaDO extends DurableObject<never> {
       this.markSettled(streamId);
       return { status: "SETTLED", deliveredBytes: enqueuedBytes } as const;
     });
+    // B10: a settlement advances usage_revision -> pending submission.
+    if (result.status === "SETTLED") await this.seedAlarm();
+    return result;
   }
 
   /**
@@ -341,7 +364,7 @@ export class OwnerMediaDO extends DurableObject<never> {
    * nothing moves until the stream is actually past its lease.
    */
   async recoverLease(streamId: string, nowMs?: number): Promise<{ status: "UNCERTAIN" | "ALREADY_SETTLED" | "TOO_EARLY"; uncertainBytes?: number }> {
-    return this.ctx.storage.transactionSync(() => {
+    const result = this.ctx.storage.transactionSync((): { status: "UNCERTAIN" | "ALREADY_SETTLED" | "TOO_EARLY"; uncertainBytes?: number } => {
       this.ensureSchema();
       if (this.isSettled(streamId)) return { status: "ALREADY_SETTLED" } as const;
       const row = this.activeRow(streamId);
@@ -362,6 +385,8 @@ export class OwnerMediaDO extends DurableObject<never> {
       this.markSettled(streamId);
       return { status: "UNCERTAIN", uncertainBytes: reservation } as const;
     });
+    if (result.status === "UNCERTAIN") await this.seedAlarm();
+    return result;
   }
 
   async snapshot(): Promise<{
@@ -558,6 +583,154 @@ export class OwnerMediaDO extends DurableObject<never> {
       if (!day) return 0;
       return this.syncedRevisionFor(day.date);
     });
+  }
+
+  /**
+   * B10 alarm: lease recovery sweep, then (when usage-sync env is
+   * configured and submissions are pending) one usage-batch sync attempt
+   * over the global fetch. Never throws out of alarm(): every step is
+   * guarded, and while work remains (pending submissions after a
+   * retryable failure, or active leases) the alarm is rescheduled with a
+   * bounded delay. Seeding (seedAlarm, shared nextAlarmDue) happens after
+   * the mutating tx commits in admit/settle/recoverLease — setAlarm is
+   * async and cannot run inside transactionSync.
+   */
+  async alarm(): Promise<void> {
+    try {
+      await this.recoverExpiredLeases();
+    } catch {
+      // Lease work is best-effort per firing; rescheduling below re-arms.
+    }
+    try {
+      await this.syncPendingUsageOnce();
+    } catch {
+      // syncUsageBatchOnce already converts transport failures to
+      // outcomes; this guard keeps alarm() itself from ever throwing.
+    }
+    try {
+      const due = this.nextAlarmDue();
+      if (due !== null) await this.ctx.storage.setAlarm(due);
+    } catch {
+      // A lost reschedule self-heals on the next mutating op's seed.
+    }
+  }
+
+  private async recoverExpiredLeases(): Promise<void> {
+    const now = Date.now();
+    const expired = this.ctx.storage.transactionSync(() => {
+      this.ensureSchema();
+      const rows = this.ctx.storage.sql.exec(
+        "SELECT stream_id FROM owner_media_active WHERE lease_deadline_ms <= ?", now,
+      ).toArray() as { stream_id: string }[];
+      return rows.map((r) => r.stream_id);
+    });
+    for (const streamId of expired) {
+      await this.recoverLease(streamId, now);
+    }
+  }
+
+  private async syncPendingUsageOnce(): Promise<void> {
+    const cfg = this.usageSyncConfig();
+    if (!cfg) return;
+    const pending = await this.capturePendingSubmissions();
+    if (pending.length === 0) return;
+    await this.syncUsageBatchOnce({
+      userId: this.ownerUserId(),
+      deps: {
+        fetchFn: (req: Request) => fetch(req),
+        baseUrl: cfg.baseUrl,
+        keyId: cfg.keyId,
+        secret: cfg.secret,
+        environment: cfg.environment,
+        timestampSeconds: String(Math.floor(Date.now() / 1000)),
+      },
+    });
+  }
+
+  /** Configured usage-sync env, or null (alarm sync is then a no-op). */
+  private usageSyncConfig(): { baseUrl: string; keyId: string; secret: string; environment: string } | null {
+    const env = (this.env ?? {}) as OwnerMediaEnv;
+    const baseUrl = env.BACKEND_USAGE_BATCH_URL?.trim();
+    const raw = env.MEDIA_USAGE_BATCH_HMAC_KEYRING?.trim();
+    if (!baseUrl || !raw) return null;
+    const environment = env.VIAPOST_MEDIA_ENVIRONMENT?.trim() ?? "";
+    if (environment !== "local" && environment !== "staging" && environment !== "production") return null;
+    const wanted = env.MEDIA_USAGE_BATCH_KEY_ID?.trim() || undefined;
+    let keyId: string;
+    let secret: string;
+    if (raw.startsWith("{")) {
+      let entries: [string, string][];
+      try {
+        entries = Object.entries(JSON.parse(raw) as Record<string, unknown>)
+          .filter((e): e is [string, string] => typeof e[1] === "string" && e[1].length > 0);
+      } catch {
+        return null;
+      }
+      const picked = entries.find(([k]) => k === wanted) ?? entries[0];
+      if (!picked) return null;
+      [keyId, secret] = picked;
+    } else {
+      keyId = wanted ?? "1";
+      secret = raw;
+    }
+    return { baseUrl, keyId, secret, environment };
+  }
+
+  private syncRetryDelayMs(): number {
+    const raw = (this.env as OwnerMediaEnv | undefined)?.USAGE_SYNC_BATCH_DELAY_SECONDS;
+    const secs = Number(raw);
+    if (!raw || !Number.isSafeInteger(secs) || secs <= 0) return DEFAULT_SYNC_RETRY_MS;
+    return Math.min(MAX_SYNC_RETRY_MS, Math.max(MIN_SYNC_RETRY_MS, secs * 1000));
+  }
+
+  /** userId for the batch DTO, derived from the DO name (`user:<id>:owner`
+   *  / `grant:<id>:owner` / bare id); falls back to the DO id string. */
+  private ownerUserId(): string {
+    const name = this.ctx.id.name;
+    if (name) {
+      const m = /^(?:user|grant):(.+):owner$/.exec(name);
+      return m ? m[1] : name;
+    }
+    return this.ctx.id.toString();
+  }
+
+  /** Next alarm due from durable state (shared by seedAlarm and alarm()
+   *  rescheduling so they cannot drift): earliest active lease deadline,
+   *  plus now+bounded-delay while configured usage sync has pending
+   *  submissions. Null when neither candidate exists. */
+  private nextAlarmDue(now: number = Date.now()): number | null {
+    return this.ctx.storage.transactionSync(() => {
+      this.ensureSchema();
+      const candidates: number[] = [];
+      const leases = this.ctx.storage.sql.exec(
+        "SELECT MIN(lease_deadline_ms) AS due FROM owner_media_active",
+      ).toArray() as { due: number | null }[];
+      const leaseDue = leases[0]?.due;
+      if (leaseDue !== null && leaseDue !== undefined) {
+        candidates.push(leaseDue > now ? leaseDue : now + 1_000);
+      }
+      if (this.usageSyncConfig()) {
+        const day = this.dayRow();
+        if (day && day.revision > this.syncedRevisionFor(day.date)) {
+          candidates.push(now + this.syncRetryDelayMs());
+        }
+      }
+      return candidates.length > 0 ? Math.min(...candidates) : null;
+    });
+  }
+
+  /** Best-effort alarm seeding after a mutating tx commits. An
+   *  already-earlier alarm is kept, never postponed. */
+  private async seedAlarm(): Promise<void> {
+    try {
+      const due = this.nextAlarmDue();
+      if (due === null) return;
+      const existing = await this.ctx.storage.getAlarm();
+      if (existing !== null && existing <= due) return;
+      await this.ctx.storage.setAlarm(due);
+    } catch {
+      // Best-effort only: the state change already committed above.
+    }
   }
 
   /**

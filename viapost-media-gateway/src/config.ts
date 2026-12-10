@@ -29,6 +29,13 @@ export interface GatewayEnv extends Record<string, unknown> {
   BACKEND_HMAC_SECRET?: string;
   BACKEND_HMAC_REVOKED_KEY_IDS?: string;
 
+  // B10: OwnerMediaDO.alarm() usage-batch sync (read inside the DO; absent
+  // = alarm sync is a safe no-op). Keyring accepts JSON-map or single secret.
+  BACKEND_USAGE_BATCH_URL?: string;
+  MEDIA_USAGE_BATCH_HMAC_KEYRING?: string;
+  MEDIA_USAGE_BATCH_KEY_ID?: string;
+  USAGE_SYNC_BATCH_DELAY_SECONDS?: string;
+
   // Grant signing (keyring in keyring.ts)
   GRANT_URL_SIGNING_KEYRING?: string;
   GRANT_SIGNING_KEY_ID?: string;
