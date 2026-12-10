@@ -138,6 +138,16 @@ interface DayRow {
   uncertainBytes: number;
 }
 
+/** B7: authenticated grantId -> routing lookup for V2 binary tokens. */
+export interface GrantRoute {
+  grantId: string;
+  deliveryVersion: number;
+  shardId: number;
+  groupId: number;
+  issuanceKid: number;
+  accessType: number;
+}
+
 interface ActiveRow {
   streamId: string;
   mediaId: string;
@@ -151,6 +161,43 @@ export class OwnerMediaDO extends DurableObject<never> {
     super(ctx, env);
     this.ensureSchema();
   }
+  /** B7: idempotently register the authenticated route for a grantId. */
+  async registerGrantRoute(route: GrantRoute): Promise<void> {
+    return this.ctx.storage.transactionSync(() => {
+      this.ensureSchema();
+      this.rawExec(
+        "INSERT OR IGNORE INTO owner_media_grant_routes (grant_id, delivery_version, shard_id, group_id, issuance_kid, access_type) VALUES (?, ?, ?, ?, ?, ?)",
+        route.grantId,
+        route.deliveryVersion,
+        route.shardId,
+        route.groupId,
+        route.issuanceKid,
+        route.accessType,
+      );
+    });
+  }
+
+  /** B7: route for an already-authenticated grantId, or null when absent. */
+  async lookupGrantRoute(grantId: string): Promise<GrantRoute | null> {
+    return this.ctx.storage.transactionSync(() => {
+      this.ensureSchema();
+      const rows = this.ctx.storage.sql.exec(
+        "SELECT grant_id, delivery_version, shard_id, group_id, issuance_kid, access_type FROM owner_media_grant_routes WHERE grant_id = ?",
+        grantId,
+      ).toArray() as { grant_id: string; delivery_version: number; shard_id: number; group_id: number; issuance_kid: number; access_type: number }[];
+      const r = rows[0];
+      if (!r) return null;
+      return {
+        grantId: r.grant_id,
+        deliveryVersion: r.delivery_version,
+        shardId: r.shard_id,
+        groupId: r.group_id,
+        issuanceKid: r.issuance_kid,
+        accessType: r.access_type,
+      };
+    });
+  }
+
   async admit(args: AdmitArgs): Promise<AdmissionResult> {
     return this.ctx.storage.transactionSync(() => {
       this.ensureSchema();
@@ -559,6 +606,14 @@ export class OwnerMediaDO extends DurableObject<never> {
         date TEXT PRIMARY KEY,
         synced_revision INTEGER NOT NULL DEFAULT 0,
         pending_revision INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS owner_media_grant_routes (
+        grant_id TEXT PRIMARY KEY,
+        delivery_version INTEGER NOT NULL,
+        shard_id INTEGER NOT NULL,
+        group_id INTEGER NOT NULL,
+        issuance_kid INTEGER NOT NULL,
+        access_type INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS owner_media_flight (
         id INTEGER PRIMARY KEY CHECK (id = 1),

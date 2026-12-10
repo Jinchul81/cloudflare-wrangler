@@ -12,6 +12,7 @@ import { emitGrantRenewalDebugLog } from "./observability/grant-debug-log";
 import { SPAN_NAMES, startStreamForwardSpan } from "./observability/spans";
 import { deriveAudience, verifyBackendSignature } from "./crypto/backend-hmac";
 import { verifyToken } from "./crypto/grant-token";
+import { decodeGrantTokenV2, verifyTokenV2, V2_TOKEN_FORMAT_VERSION, V2_TOKEN_TEXT_LENGTH } from "./crypto/grant-token-v2";
 import { backendKeyring, isBackendKeyRevoked, signingKeyring, lookupKeys } from "./crypto/keyring";
 import { grantLookupFingerprint } from "./crypto/fingerprint";
 import { issueGrant } from "./services/grant-service";
@@ -521,22 +522,56 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
     const match = url.pathname.match(PUBLIC_ROUTE);
     if (!match) return jsonError(404, "INVALID_MEDIA_URL");
     const [, token, rawFile] = match;
-    let fileName: string;
-    try {
-      fileName = decodeURIComponent(rawFile);
-    } catch {
-      return jsonError(400, "INVALID_FILE_NAME");
-    }
     span.setAttribute("media.file_name_present", true);
-    const verified = await verifyToken(token, signingKeyring(env), publicHostname(env), fileName);
-    // V2 §4.6: bad token / invalid signature → 401; unknown grant → 404.
-    if (!verified.ok) {
-      return jsonError(verified.reason === "INVALID_SIGNATURE" ? 401 : 404, "INVALID_GRANT");
+    // B7: 68-byte binary U-02 (V2) tokens are detected by exact text length
+    // + format version, authenticated FIRST (raw filename segment, hostname
+    // audience), and only then routed via OwnerMediaDO's grant-route table.
+    // signingKeyring(env) excludes revoked kids, so a revoked payload.keyId
+    // fails verifyTokenV2 as UNKNOWN_SIGNING_KEY (-> 401) exactly like V1.
+    // All other tokens take the untouched V1 path below.
+    const decodedV2 = token.length === V2_TOKEN_TEXT_LENGTH ? decodeGrantTokenV2(token) : null;
+    let fileName: string;
+    let deliveryVersion: number;
+    let shardId: number;
+    let groupId: number;
+    let uuid: string;
+    let signingKeyId: number;
+    if (decodedV2?.formatVersion === V2_TOKEN_FORMAT_VERSION) {
+      const verifiedV2 = await verifyTokenV2(token, signingKeyring(env), host, rawFile);
+      if (!verifiedV2.ok) return jsonError(401, "INVALID_GRANT");
+      const payload = verifiedV2.payload;
+      fileName = payload.filename;
+      const route = await (env.OWNER_MEDIA.getByName(payload.userUuid) as unknown as {
+        lookupGrantRoute(grantId: string): Promise<{ deliveryVersion: number; shardId: number; groupId: number; issuanceKid: number; accessType: number } | null>;
+      }).lookupGrantRoute(payload.grantId);
+      if (!route) return jsonError(404, "GRANT_NOT_FOUND");
+      if (route.issuanceKid !== payload.keyId || route.accessType !== payload.accessType) {
+        return jsonError(401, "INVALID_GRANT");
+      }
+      deliveryVersion = route.deliveryVersion;
+      shardId = route.shardId;
+      groupId = route.groupId;
+      uuid = payload.grantId;
+      signingKeyId = payload.keyId;
+    } else {
+      try {
+        fileName = decodeURIComponent(rawFile);
+      } catch {
+        return jsonError(400, "INVALID_FILE_NAME");
+      }
+      const verified = await verifyToken(token, signingKeyring(env), publicHostname(env), fileName);
+      // V2 §4.6: bad token / invalid signature → 401; unknown grant → 404.
+      if (!verified.ok) {
+        return jsonError(verified.reason === "INVALID_SIGNATURE" ? 401 : 404, "INVALID_GRANT");
+      }
+      deliveryVersion = verified.routing.deliveryVersion;
+      shardId = verified.routing.shardId;
+      groupId = verified.routing.groupId;
+      uuid = verified.routing.uuid;
+      // Slice 239: the verified signing key id, bound to this stream's
+      // revocation predicate (KID selectivity — see shouldInterrupt).
+      signingKeyId = verified.keyId;
     }
-    const { deliveryVersion, shardId, groupId, uuid } = verified.routing;
-    // Slice 239: the verified signing key id, bound to this stream's
-    // revocation predicate (KID selectivity — see shouldInterrupt).
-    const signingKeyId = verified.keyId;
     span.setAttribute("media.delivery_version", deliveryVersion);
     const group = env.GRANT_GROUP.getByName(`v${deliveryVersion}:s${shardId}:g${groupId}`) as unknown as DurableObjectStub<GrantGroupDO>;
     const keys = lookupKeys(env);
