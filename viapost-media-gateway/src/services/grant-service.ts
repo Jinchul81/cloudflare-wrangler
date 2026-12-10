@@ -5,6 +5,13 @@
 import { activeDeliveryVersion, maxGrantsPerGroup, SHARD_COUNT_BY_VERSION, publicHostname, type GatewayEnv } from "../config";
 import { grantLookupFingerprint, calculateShard, requestFingerprint, canonicalJson, hashEffectivePolicy } from "../crypto/fingerprint";
 import { signToken } from "../crypto/grant-token";
+import {
+  signTokenV2,
+  encodeCanonicalFilenameSegment,
+  V2_ACCESS_DASHBOARD_PREVIEW,
+  V2_ACCESS_PROVIDER_FETCH,
+  type V2AccessType,
+} from "../crypto/grant-token-v2";
 import { signingKeyring, pickFreshSigningKey, lookupActive } from "../crypto/keyring";
 import { idempotencyStub } from "../durable-objects/idempotency-index";
 import type { ShardAllocatorDO, ReserveResult } from "../durable-objects/shard-allocator";
@@ -145,7 +152,25 @@ export async function issueGrant(env: GatewayEnv, body: GrantBody): Promise<Allo
   const audience = publicHostname(env);
   const activeKey = pickFreshSigningKey(env);
   if (!activeKey) throw new Error("GRANT_URL_SIGNING_KEYRING has no non-VERIFY_ONLY signing key");
-  const url = `https://${audience}/${await signToken(activeKey.secret, activeKey.id, { deliveryVersion: version, shardId, groupId, uuid }, audience, body.deliveryFileName)}/${encodeURIComponent(body.deliveryFileName)}`;
+  // B8: opt-in V2 binary issuance. Unset/"v1" keeps the exact V1 path below.
+  // The grant uuid is both the V2 grantId (GrantGroupDO lookup key) and the
+  // OwnerMediaDO name (userUuid) — the only identity available for every
+  // access mode (PROVIDER_FETCH carries no authenticatedUserId).
+  let url: string;
+  let v2AccessType: V2AccessType | undefined;
+  if (env.GRANT_TOKEN_FORMAT === "v2") {
+    const v2Audience = new URL(`https://${audience}`).hostname.toLowerCase();
+    v2AccessType = body.accessMode === "PROVIDER_FETCH" ? V2_ACCESS_PROVIDER_FETCH : V2_ACCESS_DASHBOARD_PREVIEW;
+    const v2Token = await signTokenV2(
+      activeKey.secret,
+      activeKey.id,
+      { userUuid: uuid, grantId: uuid, filename: body.deliveryFileName, keyId: activeKey.id, accessType: v2AccessType },
+      v2Audience,
+    );
+    url = `https://${audience}/${v2Token}/${encodeCanonicalFilenameSegment(body.deliveryFileName)}`;
+  } else {
+    url = `https://${audience}/${await signToken(activeKey.secret, activeKey.id, { deliveryVersion: version, shardId, groupId, uuid }, audience, body.deliveryFileName)}/${encodeURIComponent(body.deliveryFileName)}`;
+  }
   grant.issuanceKid = activeKey.id;
   grant.issuedUrl = url;
   const created = await (group as unknown as { createGrant(g: GrantRecord): Promise<{ status: string }> }).createGrant(grant);
@@ -154,6 +179,14 @@ export async function issueGrant(env: GatewayEnv, body: GrantBody): Promise<Allo
   }
   if (created.status === "CONFLICT") {
     return { status: "CONFLICT", deliveryVersion: version, shardId, groupId, error: "IDEMPOTENCY_KEY_MISMATCH" };
+  }
+  if (v2AccessType !== undefined) {
+    // B7 route table: public V2 resolution authenticates the token first,
+    // then OwnerMediaDO(userUuid).lookupGrantRoute(grantId). Registered
+    // before the issued URL can be returned/completed.
+    await (env.OWNER_MEDIA.getByName(uuid) as unknown as {
+      registerGrantRoute(route: { grantId: string; deliveryVersion: number; shardId: number; groupId: number; issuanceKid: number; accessType: number }): Promise<void>;
+    }).registerGrantRoute({ grantId: uuid, deliveryVersion: version, shardId, groupId, issuanceKid: activeKey.id, accessType: v2AccessType });
   }
 
   const committed = await (allocator as unknown as {

@@ -4,7 +4,7 @@
 // three direction keyrings — a companion env var per direction listing
 // revoked key ids, comma-separated:
 //   BACKEND_HMAC_REVOKED_KEY_IDS       (string ids, X-Viapost-Key-Id)
-//   GRANT_URL_SIGNING_REVOKED_KEY_IDS  (numeric ids 0..255)
+//   GRANT_URL_SIGNING_REVOKED_KEY_IDS  (numeric ids 1..65535)
 //   GRANT_LOOKUP_REVOKED_KEY_IDS       (string ids)
 // Revoked ids are excluded here, at the keyring layer, so downstream
 // fail-closed paths are reused unchanged (UNKNOWN_SIGNING_KEY on grant
@@ -115,7 +115,10 @@ export function signingKeyring(env: {
   GRANT_URL_SIGNING_VERIFY_ONLY_KEY_IDS?: string;
 }): SigningKey[] {
   const idFromEnv = env.GRANT_SIGNING_KEY_ID ? Number(env.GRANT_SIGNING_KEY_ID) : 1;
-  const activeId = Number.isInteger(idFromEnv) && idFromEnv >= 0 && idFromEnv <= 255 ? idFromEnv : 1;
+  // B8: KID bound widened to uint16 (1..65535; 0 reserved/rejected) so V2
+  // binary tokens can use kids > 255. V1 tokens carry a uint8 KID byte and
+  // signToken enforces its own bound there.
+  const activeId = Number.isInteger(idFromEnv) && idFromEnv >= 1 && idFromEnv <= 65535 ? idFromEnv : 1;
   const raw = env.GRANT_URL_SIGNING_KEYRING ?? env.GRANT_SIGNING_SECRET;
   const revoked = parseRevokedKeyIds(env.GRANT_URL_SIGNING_REVOKED_KEY_IDS);
   const verifyOnly = parseRevokedKeyIds(env.GRANT_URL_SIGNING_VERIFY_ONLY_KEY_IDS);
@@ -123,7 +126,7 @@ export function signingKeyring(env: {
   const keys: SigningKey[] = [];
   for (const [k, secret] of map) {
     const id = Number(k);
-    if (Number.isInteger(id) && id >= 0 && id <= 255 && !revoked.has(String(id))) {
+    if (Number.isInteger(id) && id >= 1 && id <= 65535 && !revoked.has(String(id))) {
       keys.push({ id, secret, verifyOnly: verifyOnly.has(String(id)) });
     }
   }

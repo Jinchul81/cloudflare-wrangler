@@ -59,6 +59,8 @@ export async function signToken(
   filename: string,
 ): Promise<string> {
   assertSecret(secret, "GRANT_URL_SIGNING_KEYRING");
+  // V1 carries the KID in a single byte; uint16 kids (B8/V2) must not truncate.
+  if (!Number.isInteger(keyId) || keyId < 0 || keyId > 255) throw new Error("invalid V1 key id");
   const payload = routingBytes(routing);
   const mac = await signRaw(secret, hmacInput(keyId, payload, audience, filename));
   const blob = new Uint8Array(2 + payload.length + mac.length);

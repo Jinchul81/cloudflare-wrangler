@@ -35,6 +35,9 @@ export interface GatewayEnv extends Record<string, unknown> {
   GRANT_SIGNING_SECRET?: string;
   GRANT_URL_SIGNING_REVOKED_KEY_IDS?: string;
   GRANT_URL_SIGNING_VERIFY_ONLY_KEY_IDS?: string;
+  // B8: opt-in V2 binary grant-token issuance. Unset/"v1" = existing V1
+  // issuance untouched; "v2" signs 68-byte binary U-02 tokens instead.
+  GRANT_TOKEN_FORMAT?: "v1" | "v2";
 
   // Grant lookup (keyring, same rotation model as the other two)
   GRANT_LOOKUP_KEYRING?: string;

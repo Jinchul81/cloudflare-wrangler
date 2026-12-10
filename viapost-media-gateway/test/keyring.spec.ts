@@ -9,8 +9,9 @@ describe("keyring rotation contract", () => {
   });
 
   it("signing keyring parses numeric keyIds and ignores invalid ones", () => {
-    const keys = signingKeyring({ GRANT_URL_SIGNING_KEYRING: JSON.stringify({ 3: "a", 300: "invalid", "x": "gone" }) });
-    expect(keys.map((k) => k.id)).toEqual([3]);
+    // B8: bound widened to uint16 — 300 is now valid; 0 and 65536 stay invalid.
+    const keys = signingKeyring({ GRANT_URL_SIGNING_KEYRING: JSON.stringify({ 3: "a", 300: "uint16", 0: "zero", 65536: "too-big", "x": "gone" }) });
+    expect(keys.map((k) => k.id)).toEqual([3, 300]);
   });
 
   it("lookup keyring: multi-key returns every secret, single secret defaults to id 1", () => {
