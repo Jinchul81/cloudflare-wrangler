@@ -6,7 +6,10 @@
   "compatibility_date": "2026-10-19",
 
   "workers_dev": false,
-  "cache": { "enabled": false },
+  "cache": {
+    "enabled": true,
+    "cross_version_cache": true
+  },
 
   "secrets": {
     "required": ["BACKEND_HMAC_KEYRING", "GRANT_URL_SIGNING_KEYRING", "GRANT_LOOKUP_KEYRING"]
@@ -105,6 +108,10 @@
   "env": {
     "staging": {
       "workers_dev": true,
+      "cache": {
+        "enabled": true,
+        "cross_version_cache": true
+      },
       "secrets": {
         "required": ["BACKEND_HMAC_KEYRING", "GRANT_URL_SIGNING_KEYRING", "GRANT_LOOKUP_KEYRING"]
       },

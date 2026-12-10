@@ -734,7 +734,7 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
         }));
       if (preflight.status === 304) {
         const etag = preflight.headers.get("etag");
-        // V2 §6.9 Browser Cache: private, max-age=<BROWSER_CACHE_TTL_SECONDS> + ETag.
+        // V2 §6.9 Browser Cache: public, max-age=<BROWSER_CACHE_TTL_SECONDS> + ETag.
         // Reader's `public, max-age=<READER_CACHE_TTL_SECONDS>` is NOT forwarded.
         const headers = new Headers(browserCacheHeaders(etag, browserCacheTtlSeconds(env)));
         headers.set("X-Content-Type-Options", "nosniff");
@@ -1122,7 +1122,7 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
     const v = readerResponse.headers.get(name);
     if (v !== null) headers.set(name, v);
   }
-  // V2 §6.9 Browser Cache: private, max-age=<BROWSER_CACHE_TTL_SECONDS> + ETag.
+  // V2 §6.9 Browser Cache: public, max-age=<BROWSER_CACHE_TTL_SECONDS> + ETag.
   // Do NOT forward Reader's `public, max-age=<READER_CACHE_TTL_SECONDS>`.
   for (const [name, value] of new Headers(browserCacheHeaders(headers.get("etag"), browserCacheTtlSeconds(env))).entries()) {
     headers.set(name, value);

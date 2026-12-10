@@ -1,7 +1,10 @@
-// B23: V2 Browser Cache — Gateway outward public media responses emit
-// `private, max-age=<BROWSER_CACHE_TTL_SECONDS>` + ETag (never Reader's
-// internal `public, max-age=...`, never `cf-cache-status`); errors stay
-// `private, no-store, max-age=0`.
+// B23/B25: Gateway outward public media responses emit
+// `public, max-age=<BROWSER_CACHE_TTL_SECONDS>` + ETag so both the browser
+// and Gateway Workers Caching (`cache.enabled: true`,
+// `cross_version_cache: true`) can cache immutable media (`cf-cache-status:
+// HIT` at the edge). Reader's internal `cf-cache-status` is never leaked
+// directly from FORWARDED_HEADERS; errors / `/healthz` stay
+// `private, no-store, max-age=0` so Workers Caching never caches them.
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { env, SELF } from "cloudflare:test";
 
@@ -84,13 +87,12 @@ describe("B23 Gateway Browser Cache-Control", () => {
     origMode = undefined;
   });
 
-  it("public GET 200 emits private, max-age=<test binding 300> + ETag, no public/cf-cache-status", async () => {
+  it("public GET 200 emits public, max-age=<test binding 300> + ETag, no leaked cf-cache-status", async () => {
     const url = await issueUrl();
     const res = await SELF.fetch(url);
     expect(res.status).toBe(200);
-    expect(res.headers.get("cache-control")).toBe("private, max-age=300");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=300");
     expect(res.headers.get("etag")).toBeTruthy();
-    expect(res.headers.get("cache-control")).not.toContain("public");
     expect(res.headers.get("cf-cache-status")).toBeNull();
     await res.arrayBuffer();
   });
@@ -100,23 +102,23 @@ describe("B23 Gateway Browser Cache-Control", () => {
     const url = await issueUrl();
     const res = await SELF.fetch(url);
     expect(res.status).toBe(200);
-    expect(res.headers.get("cache-control")).toBe("private, max-age=14400");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=14400");
     expect(res.headers.get("etag")).toBeTruthy();
     await res.arrayBuffer();
   });
 
-  it("public GET 206 (R2_ONLY range) emits private, max-age=<ttl> + ETag", async () => {
+  it("public GET 206 (R2_ONLY range) emits public, max-age=<ttl> + ETag", async () => {
     origMode = setEnv("MEDIA_READ_MODE", "R2_ONLY");
     const url = await issueUrl();
     const res = await SELF.fetch(url, { headers: { Range: "bytes=0-9" } });
     expect(res.status).toBe(206);
-    expect(res.headers.get("cache-control")).toBe("private, max-age=300");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=300");
     expect(res.headers.get("etag")).toBeTruthy();
     expect(res.headers.get("cf-cache-status")).toBeNull();
     await res.arrayBuffer();
   });
 
-  it("conditional GET 304 emits private, max-age=<ttl> + ETag", async () => {
+  it("conditional GET 304 emits public, max-age=<ttl> + ETag", async () => {
     const url = await issueUrl();
     const first = await SELF.fetch(url);
     expect(first.status).toBe(200);
@@ -125,7 +127,7 @@ describe("B23 Gateway Browser Cache-Control", () => {
     await first.arrayBuffer();
     const res = await SELF.fetch(url, { headers: { "If-None-Match": etag! } });
     expect(res.status).toBe(304);
-    expect(res.headers.get("cache-control")).toBe("private, max-age=300");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=300");
     expect(res.headers.get("etag")).toBe(etag);
   });
 
@@ -137,5 +139,11 @@ describe("B23 Gateway Browser Cache-Control", () => {
     const legacy = await SELF.fetch("https://media.viapost.net/user/t/m1.mp4?exp=1893456000&sig=deadbeef");
     expect(legacy.status).toBe(410);
     expect(legacy.headers.get("cache-control")).toBe("private, no-store, max-age=0");
+
+    // B25: /healthz must stay no-store so Workers Caching never caches it.
+    const healthz = await SELF.fetch("https://media.viapost.net/healthz");
+    expect(healthz.status).toBe(200);
+    expect(healthz.headers.get("cache-control")).toBe("private, no-store, max-age=0");
+    await healthz.arrayBuffer();
   });
 });

@@ -154,11 +154,15 @@ export async function proxyToReader(
 }
 
 /**
- * V2 §6.9 Browser Cache Policy: `private, max-age=<BROWSER_CACHE_TTL_SECONDS>`
- * + ETag (conditional GET revalidates / 304 short-circuits the stream).
- * Independent of Reader's internal Workers Cache policy — Reader's
- * `public, max-age=<READER_CACHE_TTL_SECONDS>` controls the internal
- * R2-serving cache only and must NOT be forwarded to the client.
+ * V2 §6.9 Browser Cache Policy (B25): outward Gateway media responses emit
+ * `public, max-age=<BROWSER_CACHE_TTL_SECONDS>` (4h default, 14400) + ETag
+ * (conditional GET revalidates / 304 short-circuits the stream), so both
+ * browser cache and Gateway Workers Caching (`cache.enabled: true`,
+ * `cross_version_cache: true`) can cache immutable media and serve
+ * `cf-cache-status: HIT` at the edge. Reader's internal cache independently
+ * uses `public, max-age=<READER_CACHE_TTL_SECONDS>` (7 days) for the
+ * internal R2-serving cache only; its value (and `cf-cache-status`) must
+ * NOT be forwarded to the client.
  */
 export function browserCacheHeaders(
   etag: string | null,
@@ -166,7 +170,7 @@ export function browserCacheHeaders(
 ): HeadersInit {
   const headers = new Headers();
   if (etag) headers.set("ETag", etag);
-  headers.set("Cache-Control", `private, max-age=${maxAgeSeconds}`);
+  headers.set("Cache-Control", `public, max-age=${maxAgeSeconds}`);
   return headers;
 }
 
