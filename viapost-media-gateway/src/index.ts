@@ -562,7 +562,10 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
       const verified = await verifyToken(token, signingKeyring(env), publicHostname(env), fileName);
       // V2 §4.6: bad token / invalid signature → 401; unknown grant → 404.
       if (!verified.ok) {
-        return jsonError(verified.reason === "INVALID_SIGNATURE" ? 401 : 404, "INVALID_GRANT");
+        // B12: UNKNOWN_SIGNING_KEY (incl. emergency-revoked kid, excluded
+        // at the keyring layer) is an authentication failure like a bad
+        // signature -> 401. Other reasons keep legacy 404.
+        return jsonError(verified.reason === "INVALID_SIGNATURE" || verified.reason === "UNKNOWN_SIGNING_KEY" ? 401 : 404, "INVALID_GRANT");
       }
       deliveryVersion = verified.routing.deliveryVersion;
       shardId = verified.routing.shardId;

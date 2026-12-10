@@ -130,9 +130,11 @@ export function signingKeyring(env: {
       keys.push({ id, secret, verifyOnly: verifyOnly.has(String(id)) });
     }
   }
-  if (keys.length === 0 && raw && !revoked.has(String(activeId))) {
-    keys.push({ id: activeId, secret: raw, verifyOnly: verifyOnly.has(String(activeId)) });
-  }
+  // B12: no fallback resurrection — when every configured key is revoked
+  // (or invalid), the ring stays empty so fresh issuance fails closed
+  // instead of minting under a fabricated activeId with the raw keyring
+  // string as its secret. Single-secret form is already handled by the
+  // loop above via parseKeyring(activeId).
   return keys;
 }
 
