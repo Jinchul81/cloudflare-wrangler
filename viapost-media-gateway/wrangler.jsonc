@@ -85,8 +85,8 @@
         "required": ["BACKEND_HMAC_KEYRING", "GRANT_URL_SIGNING_KEYRING", "GRANT_LOOKUP_KEYRING"]
       },
       "vars": {
-        "MEDIA_PUBLIC_HOSTNAME": "media.viapost.net",
-        "MEDIA_ALLOWED_HOSTNAMES": "media.viapost.net",
+        "MEDIA_PUBLIC_HOSTNAME": "viapost-media-gateway-staging.jinchul.workers.dev",
+        "MEDIA_ALLOWED_HOSTNAMES": "viapost-media-gateway-staging.jinchul.workers.dev",
         "MEDIA_READ_MODE": "CACHE_FIRST",
         "ACTIVE_DELIVERY_VERSION": "2",
         "MAX_GRANTS_PER_GROUP": "64",
@@ -94,7 +94,28 @@
         "AUTH_CLOCK_SKEW_SECONDS": "300",
         "CORS_ALLOWED_ORIGINS": "https://dash.viapost.net",
         "GRANT_TOKEN_FORMAT": "v2",
-        "VIAPOST_MEDIA_ENVIRONMENT": "staging"
+        "VIAPOST_MEDIA_ENVIRONMENT": "staging",
+        "DASHBOARD_GRANT_TTL_SECONDS": "1100",
+        "DASHBOARD_GRANT_RENEW_BEFORE_SECONDS": "100",
+        "PROVIDER_GRANT_TTL_SECONDS": "1200",
+        "PROVIDER_GRANT_RENEW_BEFORE_SECONDS": "200",
+        "BROWSER_CACHE_TTL_SECONDS": "300",
+        "READER_CACHE_TTL_SECONDS": "400",
+        "WORKERS_CACHE_MAX_OBJECT_SIZE_MB": "5.5",
+        "USER_DAILY_TRANSFER_LIMIT_MB": "1024",
+        "MAX_DASHBOARD_STREAMS_PER_USER": "71",
+        "MAX_DASHBOARD_STREAMS_PER_MEDIA": "72",
+        "MAX_STREAM_DURATION_SECONDS": "600",
+        "STREAM_LEASE_TTL_SECONDS": "900",
+        "SETTLED_STREAM_ID_RETENTION_SECONDS": "620",
+        "USAGE_SYNC_BATCH_DELAY_SECONDS": "60",
+        "DAILY_USAGE_RETENTION_DAYS": "90",
+        "MEDIA_DELIVERY_MODE": "CACHE_FIRST",
+        "READER_CACHE_SCHEMA_VERSION": "staging-v1",
+        "USAGE_SYNC_AUTO_RETRY": "false",
+        "OPS_LOG_RETENTION_DAYS": "30",
+        "SECURITY_LOG_RETENTION_DAYS": "90",
+        "DEBUG_GRANT_RENEWAL_LOG": "false"
       },
       "durable_objects": {
         "bindings": [
