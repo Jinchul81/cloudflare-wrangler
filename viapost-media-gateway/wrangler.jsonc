@@ -81,6 +81,7 @@
 
   "env": {
     "staging": {
+      "workers_dev": true,
       "secrets": {
         "required": ["BACKEND_HMAC_KEYRING", "GRANT_URL_SIGNING_KEYRING", "GRANT_LOOKUP_KEYRING"]
       },
