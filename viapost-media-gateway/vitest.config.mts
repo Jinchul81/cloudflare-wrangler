@@ -55,7 +55,7 @@ export default defineConfig({
         },
         // R2 for Reader (integration): env.MEDIA_BUCKET is available in both the
         // test env and the Reader Worker via Service Binding.
-        r2Buckets: ["viapost-media-dev"],
+        r2Buckets: ["viapost-media"],
         // Register Reader as an auxiliary Worker so the Service Binding
         // `{ binding: "MEDIA_READER", service: "viapost-media-reader" }` resolves
         // in the vitest pool (same bucket name as the binding).
@@ -65,7 +65,7 @@ export default defineConfig({
             modules: true,
             scriptPath: "test/reader-entry.js",
             compatibilityDate: "2026-12-06",
-            r2Buckets: { MEDIA_BUCKET: "viapost-media-dev" },
+            r2Buckets: { MEDIA_BUCKET: "viapost-media" },
           },
         ],
       },
