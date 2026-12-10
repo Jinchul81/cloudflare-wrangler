@@ -11,11 +11,13 @@
   "preview_urls": false,
 
   "vars": {
-    "WORKERS_CACHE_MAX_OBJECT_SIZE_MB": "512"
+    "WORKERS_CACHE_MAX_OBJECT_SIZE_MB": "512",
+    "READER_CACHE_TTL_SECONDS": "604800"
   },
 
   "cache": {
-    "enabled": true
+    "enabled": true,
+    "cross_version_cache": true
   },
 
   "r2_buckets": [
@@ -45,7 +47,8 @@
   "env": {
     "staging": {
       "vars": {
-        "WORKERS_CACHE_MAX_OBJECT_SIZE_MB": "512"
+        "WORKERS_CACHE_MAX_OBJECT_SIZE_MB": "512",
+        "READER_CACHE_TTL_SECONDS": "604800"
       },
       "r2_buckets": [
         {

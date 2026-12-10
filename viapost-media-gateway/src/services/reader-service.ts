@@ -154,20 +154,19 @@ export async function proxyToReader(
 }
 
 /**
- * Browser Cache Policy (docs/prompts §802): preview responses are stored
- * privately but revalidated against the Gateway on every use, with ETag
- * driving the conditional GET (304 short-circuits the stream). This is
- * independent of Reader's Workers Cache policy — Reader's `public,
- * max-age=300` controls the internal R2-serving cache only and must NOT
- * be forwarded to the client.
+ * V2 §6.9 Browser Cache Policy: `private, max-age=<BROWSER_CACHE_TTL_SECONDS>`
+ * + ETag (conditional GET revalidates / 304 short-circuits the stream).
+ * Independent of Reader's internal Workers Cache policy — Reader's
+ * `public, max-age=<READER_CACHE_TTL_SECONDS>` controls the internal
+ * R2-serving cache only and must NOT be forwarded to the client.
  */
 export function browserCacheHeaders(
   etag: string | null,
+  maxAgeSeconds: number = 14400,
 ): HeadersInit {
   const headers = new Headers();
   if (etag) headers.set("ETag", etag);
-  // `private` (+ `no-cache` revalidation via ETag) — Browser Cache Policy.
-  headers.set("Cache-Control", "private, no-cache");
+  headers.set("Cache-Control", `private, max-age=${maxAgeSeconds}`);
   return headers;
 }
 

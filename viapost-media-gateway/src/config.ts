@@ -69,6 +69,8 @@ export interface GatewayEnv extends Record<string, unknown> {
   READER_CACHE_SCHEMA_VERSION?: string;
   ACTIVE_DELIVERY_VERSION?: string;
   MAX_GRANT_TTL_SECONDS?: string;
+  // B23 (V2 §6.9 Browser Cache Policy): outward `private, max-age=<this>`.
+  BROWSER_CACHE_TTL_SECONDS?: string;
   AUTH_CLOCK_SKEW_SECONDS?: string;
   MAX_GRANTS_PER_GROUP?: string;
   CORS_ALLOWED_ORIGINS?: string;
@@ -181,6 +183,12 @@ export function readPositiveInt(value: string | undefined, fallback: number): nu
 
 export function maxGrantTtlSeconds(env: GatewayEnv): number {
   return readPositiveInt(env.MAX_GRANT_TTL_SECONDS, 7200);
+}
+
+/** B23 (V2 §6.9): Browser Cache TTL for outward public media responses.
+ *  Production & staging = 14400 (4 hours) via wrangler vars. */
+export function browserCacheTtlSeconds(env: GatewayEnv): number {
+  return readPositiveInt(env.BROWSER_CACHE_TTL_SECONDS, 14400);
 }
 
 export function authClockSkewSeconds(env: GatewayEnv): number {

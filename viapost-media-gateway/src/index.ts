@@ -5,7 +5,7 @@
  * Public delivery resolves the grant from GrantGroupDO and proxies to Reader.
  */
 import { tracing } from "cloudflare:workers";
-import { activeDeliveryVersion, allowedHostnames, allowLoopbackDev, authClockSkewSeconds, isLoopbackHost, maxGrantTtlSeconds, publicHostname, revocationGraceMs, revocationPollBytes, revocationPollMs, type GatewayEnv } from "./config";
+import { activeDeliveryVersion, allowedHostnames, allowLoopbackDev, authClockSkewSeconds, browserCacheTtlSeconds, isLoopbackHost, maxGrantTtlSeconds, publicHostname, revocationGraceMs, revocationPollBytes, revocationPollMs, type GatewayEnv } from "./config";
 import { ConfigError, admissionInputsFromEnv, debugGrantRenewalLogFromEnv, type AdmissionInputs } from "./config/settings-catalog";
 import { logEvent, logError } from "./observability/logger";
 import { emitGrantRenewalDebugLog } from "./observability/grant-debug-log";
@@ -734,10 +734,9 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
         }));
       if (preflight.status === 304) {
         const etag = preflight.headers.get("etag");
-        // Browser Cache Policy (§802): private + revalidate via ETag.
-        // Reader's `public, max-age=300` is NOT forwarded — it only
-        // controls Reader Workers Cache, independent of the browser.
-        const headers = new Headers(browserCacheHeaders(etag));
+        // V2 §6.9 Browser Cache: private, max-age=<BROWSER_CACHE_TTL_SECONDS> + ETag.
+        // Reader's `public, max-age=<READER_CACHE_TTL_SECONDS>` is NOT forwarded.
+        const headers = new Headers(browserCacheHeaders(etag, browserCacheTtlSeconds(env)));
         headers.set("X-Content-Type-Options", "nosniff");
         applyCors(request, headers, env);
         logEvent("info", { event: "media.delivery.not_modified", requestId, deliveryId: requestId, status: 304, outcome: "NOT_MODIFIED", accessMode: grant.accessMode, deliveryVersion, tenantRef: grant.tenantId || undefined });
@@ -1123,10 +1122,9 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
     const v = readerResponse.headers.get(name);
     if (v !== null) headers.set(name, v);
   }
-  // Browser Cache Policy (§802): private + revalidate via ETag. Do NOT
-  // forward Reader's `public, max-age=300` — that is the Reader Workers
-  // Cache policy only (independent cache layer).
-  for (const [name, value] of new Headers(browserCacheHeaders(headers.get("etag"))).entries()) {
+  // V2 §6.9 Browser Cache: private, max-age=<BROWSER_CACHE_TTL_SECONDS> + ETag.
+  // Do NOT forward Reader's `public, max-age=<READER_CACHE_TTL_SECONDS>`.
+  for (const [name, value] of new Headers(browserCacheHeaders(headers.get("etag"), browserCacheTtlSeconds(env))).entries()) {
     headers.set(name, value);
   }
   headers.set("X-Content-Type-Options", "nosniff");

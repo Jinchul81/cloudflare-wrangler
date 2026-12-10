@@ -1,6 +1,6 @@
 import { env, SELF } from "cloudflare:test";
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { resolveCacheThreshold, parseReaderObjectPath } from "../src/index";
+import { resolveCacheThreshold, parseReaderObjectPath, resolveReaderCacheTtl } from "../src/index";
 
 const ORIGINAL_KEY = "user/tenant-1/media-original.mp4";
 const DERIVED_KEY = "internal/derived/auto-scale/tiktok-photo/artifact-1.jpg";
@@ -400,13 +400,13 @@ describe("Media Reader (Phase 3 R2 connection)", () => {
     expect(exact.status).toBe(200);
   });
 
-  it("R05 unset: small object keeps cacheable full response (public, max-age=300)", async () => {
+  it("R05 unset: small object keeps cacheable full response (public, max-age=604800)", async () => {
     const res = await SELF.fetch(
       `https://reader.internal/objects/${encodeURIComponent(ORIGINAL_KEY)}`,
       { headers: gatewayContext() },
     );
     expect(res.status).toBe(200);
-    expect(res.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=604800");
     expect(new Uint8Array(await res.arrayBuffer())).toEqual(ORIGINAL_BODY);
   });
 
@@ -423,7 +423,7 @@ describe("Media Reader (Phase 3 R2 connection)", () => {
       expect(res.status).toBe(200);
       expect(new Uint8Array(await res.arrayBuffer())).toEqual(ORIGINAL_BODY);
       //irect-path indicator: never cacheable
-      expect(res.headers.get("cache-control")).not.toContain("public, max-age=300");
+      expect(res.headers.get("cache-control")).not.toContain("public, max-age=604800");
       // Size check via head() BEFORE get() when threshold is set
       expect(r2.counts.head).toBeGreaterThan(0);
     } finally {
@@ -451,7 +451,7 @@ describe("Media Reader (Phase 3 R2 connection)", () => {
     }
   });
 
-  it("R05 large threshold: cache-first preserved (public, max-age=300)", async () => {
+  it("R05 large threshold: cache-first preserved (public, max-age=604800)", async () => {
     const orig = (env as Record<string, unknown>)["WORKERS_CACHE_MAX_OBJECT_SIZE_MB"];
     (env as Record<string, unknown>)["WORKERS_CACHE_MAX_OBJECT_SIZE_MB"] = "512";
     try {
@@ -460,7 +460,7 @@ describe("Media Reader (Phase 3 R2 connection)", () => {
         { headers: gatewayContext() },
       );
       expect(res.status).toBe(200);
-      expect(res.headers.get("cache-control")).toBe("public, max-age=300");
+      expect(res.headers.get("cache-control")).toBe("public, max-age=604800");
       expect(new Uint8Array(await res.arrayBuffer())).toEqual(ORIGINAL_BODY);
       // Range on a within-threshold object still returns full 200 cache-first
       const rangeRes = await SELF.fetch(
@@ -468,7 +468,7 @@ describe("Media Reader (Phase 3 R2 connection)", () => {
         { headers: { ...gatewayContext(), Range: "bytes=0-9" } },
       );
       expect(rangeRes.status).toBe(200);
-      expect(rangeRes.headers.get("cache-control")).toBe("public, max-age=300");
+      expect(rangeRes.headers.get("cache-control")).toBe("public, max-age=604800");
     } finally {
       if (orig === undefined) delete (env as Record<string, unknown>)["WORKERS_CACHE_MAX_OBJECT_SIZE_MB"];
       else (env as Record<string, unknown>)["WORKERS_CACHE_MAX_OBJECT_SIZE_MB"] = orig;
@@ -489,7 +489,7 @@ describe("Media Reader (Phase 3 R2 connection)", () => {
       // Valid-path bypass: direct/no-store, and size probed via head()
       // (the invalid fail-closed path issues no head probe on this GET).
       expect(res.headers.get("cache-control")).toContain("no-store");
-      expect(res.headers.get("cache-control")).not.toContain("public, max-age=300");
+      expect(res.headers.get("cache-control")).not.toContain("public, max-age=604800");
       expect(r2.counts.head).toBeGreaterThan(0);
     } finally {
       r2.restore();
@@ -509,7 +509,7 @@ describe("Media Reader (Phase 3 R2 connection)", () => {
         );
         expect(res.status).toBe(200);
         expect(new Uint8Array(await res.arrayBuffer())).toEqual(ORIGINAL_BODY);
-        expect(res.headers.get("cache-control")).not.toContain("public, max-age=300");
+        expect(res.headers.get("cache-control")).not.toContain("public, max-age=604800");
         expect(res.headers.get("cache-control")).toContain("no-store");
 
         const rangeRes = await SELF.fetch(
@@ -802,7 +802,7 @@ describe("Slice 26 P0-12-R04/T04 two-path equivalence", () => {
     expect(direct.headers.get("content-range")).toBeNull();
     // Declared cacheability class per mode contract (not client behavior):
     // CACHE_FIRST full fill is cacheable; the direct path is never cacheable.
-    expect(cacheFirst.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(cacheFirst.headers.get("cache-control")).toBe("public, max-age=604800");
     expect(direct.headers.get("cache-control")).toBe("no-store");
     const cacheBody = new Uint8Array(await cacheFirst.arrayBuffer());
     const directBody = new Uint8Array(await direct.arrayBuffer());
@@ -895,7 +895,7 @@ describe("Slice 26 P0-12-R04/T04 two-path equivalence", () => {
         expect(res.headers.get("accept-ranges")).toBe("bytes");
       }
       expect(seen[0].headers.get("cache-control")).toBe(full.headers.get("cache-control"));
-      expect(seen[0].headers.get("cache-control")).toBe("public, max-age=300");
+      expect(seen[0].headers.get("cache-control")).toBe("public, max-age=604800");
       expect(seen[1].headers.get("cache-control")).toBe(directFull.headers.get("cache-control"));
       expect(seen[1].headers.get("cache-control")).toBe("no-store");
       // Slice-12a semantics hold on either routing: metadata-only, no fill.
@@ -952,7 +952,7 @@ describe("Slice 26 P0-12-R04/T04 two-path equivalence", () => {
 // metadata (no additional probe, zero get()) to derive Cache-Control with
 // the same routing/threshold semantics as GET: R2_ONLY / invalid threshold
 // (fail closed) / valid threshold with size > maxBytes -> no-store;
-// otherwise -> public, max-age=300. 304 Cache-Control, GET paths, and
+// otherwise -> public, max-age=604800. 304 Cache-Control, GET paths, and
 // If-None-Match evaluation order are out of scope and unchanged here.
 // staging-only: deployed cache not claimed.
 describe("Slice 30 HEAD Cache-Control alignment with forceDirect", () => {
@@ -1045,7 +1045,7 @@ describe("Slice 30 HEAD Cache-Control alignment with forceDirect", () => {
         headers: { ...gatewayContext(), "X-Gateway-Read-Mode": "CACHE_FIRST" },
       });
       expect(res.status).toBe(200);
-      expect(res.headers.get("cache-control")).toBe("public, max-age=300");
+      expect(res.headers.get("cache-control")).toBe("public, max-age=604800");
       expect((await res.arrayBuffer()).byteLength).toBe(0);
     } finally {
       if (orig === undefined) delete (env as Record<string, unknown>)[THRESHOLD_ENV];
@@ -1053,7 +1053,7 @@ describe("Slice 30 HEAD Cache-Control alignment with forceDirect", () => {
     }
   });
 
-  it("Slice 30: HEAD CACHE_FIRST + unset threshold -> public, max-age=300 unchanged", async () => {
+  it("Slice 30: HEAD CACHE_FIRST + unset threshold -> public, max-age=604800 unchanged", async () => {
     const orig = (env as Record<string, unknown>)[THRESHOLD_ENV];
     delete (env as Record<string, unknown>)[THRESHOLD_ENV];
     try {
@@ -1062,7 +1062,7 @@ describe("Slice 30 HEAD Cache-Control alignment with forceDirect", () => {
         headers: { ...gatewayContext(), "X-Gateway-Read-Mode": "CACHE_FIRST" },
       });
       expect(res.status).toBe(200);
-      expect(res.headers.get("cache-control")).toBe("public, max-age=300");
+      expect(res.headers.get("cache-control")).toBe("public, max-age=604800");
       expect((await res.arrayBuffer()).byteLength).toBe(0);
     } finally {
       if (orig === undefined) delete (env as Record<string, unknown>)[THRESHOLD_ENV];
@@ -1292,7 +1292,7 @@ describe("Slice 37 P0-21-T04 honesty gap-fills", () => {
     try {
       const res = await SELF.fetch(OBJECT_URL, { headers: gatewayContext() });
       expect(res.status).toBe(200);
-      expect(res.headers.get("cache-control")).toBe("public, max-age=300");
+      expect(res.headers.get("cache-control")).toBe("public, max-age=604800");
       expect(res.headers.get("content-length")).toBe(String(ORIGINAL_BODY.byteLength));
       expect(new Uint8Array(await res.arrayBuffer())).toEqual(ORIGINAL_BODY);
     } finally {
@@ -1320,7 +1320,7 @@ describe("Slice 37 P0-21-T04 honesty gap-fills", () => {
         expect(res.status, label).toBe(200);
         expect(res.headers.get("content-length"), label).toBe(String(ORIGINAL_BODY.byteLength));
         expect(res.headers.get("content-range"), label).toBeNull();
-        expect(res.headers.get("cache-control"), label).toBe("public, max-age=300");
+        expect(res.headers.get("cache-control"), label).toBe("public, max-age=604800");
         expect(new Uint8Array(await res.arrayBuffer()), label).toEqual(ORIGINAL_BODY);
       }
     } finally {
@@ -1349,6 +1349,78 @@ describe("Slice 37 P0-21-T04 honesty gap-fills", () => {
       expect(new Uint8Array(await match.arrayBuffer())).toEqual(ORIGINAL_BODY.subarray(0, 10));
     } finally {
       restoreThreshold(orig);
+    }
+  });
+});
+
+// B23: V2 Reader Cache — `public, max-age=<READER_CACHE_TTL_SECONDS>`
+// (default 604800, 7 days); invalid values fail closed to `no-store`.
+describe("B23 READER_CACHE_TTL_SECONDS", () => {
+  const TTL_ENV = "READER_CACHE_TTL_SECONDS";
+  function setTtl(value: string | undefined) {
+    const orig = (env as Record<string, unknown>)[TTL_ENV];
+    if (value === undefined) delete (env as Record<string, unknown>)[TTL_ENV];
+    else (env as Record<string, unknown>)[TTL_ENV] = value;
+    return orig;
+  }
+  function restoreTtl(orig: unknown) {
+    if (orig === undefined) delete (env as Record<string, unknown>)[TTL_ENV];
+    else (env as Record<string, unknown>)[TTL_ENV] = orig;
+  }
+  const url = `https://reader.internal/objects/${encodeURIComponent(ORIGINAL_KEY)}`;
+
+  it("resolveReaderCacheTtl: undefined/empty -> 604800; strict positive int; invalid -> not ok", () => {
+    expect(resolveReaderCacheTtl(undefined)).toEqual({ ok: true, seconds: 604800 });
+    expect(resolveReaderCacheTtl("")).toEqual({ ok: true, seconds: 604800 });
+    expect(resolveReaderCacheTtl("   ")).toEqual({ ok: true, seconds: 604800 });
+    expect(resolveReaderCacheTtl("3600")).toEqual({ ok: true, seconds: 3600 });
+    expect(resolveReaderCacheTtl("604800")).toEqual({ ok: true, seconds: 604800 });
+    for (const bad of ["0", "abc", "-1", "1.5", " 3600", "3600 ", "+3600"]) {
+      expect(resolveReaderCacheTtl(bad), bad).toEqual({ ok: false, raw: bad });
+    }
+  });
+
+  it('custom READER_CACHE_TTL_SECONDS="3600" emits public, max-age=3600 on GET/HEAD/304', async () => {
+    const orig = setTtl("3600");
+    try {
+      const res = await SELF.fetch(url, { headers: gatewayContext() });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe("public, max-age=3600");
+      const etag = res.headers.get("etag");
+      await res.arrayBuffer();
+
+      const head = await SELF.fetch(url, { method: "HEAD", headers: gatewayContext() });
+      expect(head.status).toBe(200);
+      expect(head.headers.get("cache-control")).toBe("public, max-age=3600");
+
+      const notModified = await SELF.fetch(url, { headers: { ...gatewayContext(), "If-None-Match": etag! } });
+      expect(notModified.status).toBe(304);
+      expect(notModified.headers.get("cache-control")).toBe("public, max-age=3600");
+    } finally {
+      restoreTtl(orig);
+    }
+  });
+
+  it('invalid READER_CACHE_TTL_SECONDS ("0"/"abc") fails closed to no-store on GET/HEAD/304', async () => {
+    for (const bad of ["0", "abc"]) {
+      const orig = setTtl(bad);
+      try {
+        const res = await SELF.fetch(url, { headers: gatewayContext() });
+        expect(res.status, bad).toBe(200);
+        expect(res.headers.get("cache-control"), bad).toBe("no-store");
+        const etag = res.headers.get("etag");
+        await res.arrayBuffer();
+
+        const head = await SELF.fetch(url, { method: "HEAD", headers: gatewayContext() });
+        expect(head.status, bad).toBe(200);
+        expect(head.headers.get("cache-control"), bad).toBe("no-store");
+
+        const notModified = await SELF.fetch(url, { headers: { ...gatewayContext(), "If-None-Match": etag! } });
+        expect(notModified.status, bad).toBe(304);
+        expect(notModified.headers.get("cache-control"), bad).toBe("no-store");
+      } finally {
+        restoreTtl(orig);
+      }
     }
   });
 });

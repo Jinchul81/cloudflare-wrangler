@@ -1,6 +1,6 @@
 // AUTO-GENERATED from viapost-media-reader/src/index.ts — DO NOT EDIT DIRECTLY.
 // Run `npm run sync-reader-entry` to regenerate. Source sha256:
-//   ea2b4a4c8e99bd42e294cce64ff9dce9ad76c685e67a3dece2ba3f2cba0b8d0f
+//   479957d0ced014aa8470ac8bac8fea67384b7bad309f9326755fd12cdaa5f4de
 // Workerd parses this file as plain JS (no TS transpilation in aux workers).
 import { tracing } from "cloudflare:workers";
 function logReaderEvent(level, event) {
@@ -80,6 +80,17 @@ function logReaderError(event, error) {
 }
 const FORBIDDEN_LOG_FIELDS = ["r2ObjectKey", "grantFingerprint", "grantUuid", "clientIp"];
 void FORBIDDEN_LOG_FIELDS;
+/** B23: strict positive-integer Reader cache TTL. Unset/blank -> 604800 (7 days). */
+export function resolveReaderCacheTtl(raw) {
+    if (raw === undefined || raw.trim() === "")
+        return { ok: true, seconds: 604800 };
+    if (!/^[1-9]\d*$/.test(raw))
+        return { ok: false, raw };
+    const seconds = Number(raw);
+    if (!Number.isSafeInteger(seconds))
+        return { ok: false, raw };
+    return { ok: true, seconds };
+}
 // P0-12-R05 / T05: oversize bypass decision (pure helper). 3-state:
 // unset → today's behavior preserved; valid decimal-MB →
 // size > thresholdBytes bypasses cache-first to direct (strictly greater);
@@ -282,6 +293,13 @@ async function handle(request, env, requestId) {
         });
     }
     objectKey = parsedPath.objectKey;
+    // B23: V2 internal cache TTL (`public, max-age=<READER_CACHE_TTL_SECONDS>`);
+    // invalid -> fail closed to `no-store` on every cacheable path below.
+    const readerTtl = resolveReaderCacheTtl(env.READER_CACHE_TTL_SECONDS);
+    if (!readerTtl.ok) {
+        console.error("[Media Reader] invalid READER_CACHE_TTL_SECONDS (fail closed: no-store)", readerTtl.raw);
+    }
+    const readerCacheControl = readerTtl.ok ? `public, max-age=${readerTtl.seconds}` : "no-store";
     // If-None-Match (RFC 9110 §8.8.3, §13.2.2): evaluated BEFORE Range/If-Range.
     // Weak comparison, list, and wildcard are all supported. Any match → 304
     // regardless of Range. Evaluation uses HEAD so no body is read for a 304.
@@ -301,7 +319,7 @@ async function handle(request, env, requestId) {
                 status: 304,
                 headers: {
                     ETag: head.httpEtag,
-                    "Cache-Control": "public, max-age=300",
+                    "Cache-Control": readerCacheControl,
                 },
             });
         }
@@ -328,7 +346,7 @@ async function handle(request, env, requestId) {
         // head() probe and still zero get(). R2_ONLY routing, an invalid
         // threshold (fail closed, same loud log as GET), or a valid threshold
         // exceeded by meta.size (strictly greater; equality stays cacheable)
-        // -> no-store; otherwise -> public, max-age=300 unchanged.
+        // -> no-store; otherwise -> public, max-age=<READER_CACHE_TTL_SECONDS> unchanged.
         const headReadMode = (request.headers.get("X-Gateway-Read-Mode") ?? "CACHE_FIRST").toUpperCase();
         const headThreshold = resolveCacheThreshold(env.WORKERS_CACHE_MAX_OBJECT_SIZE_MB);
         let headForceDirect = headReadMode === "R2_ONLY";
@@ -339,7 +357,7 @@ async function handle(request, env, requestId) {
         else if (headThreshold.kind === "valid" && meta.size > headThreshold.maxBytes) {
             headForceDirect = true;
         }
-        headHeaders.set("Cache-Control", headForceDirect ? "no-store" : "public, max-age=300");
+        headHeaders.set("Cache-Control", headForceDirect || !readerTtl.ok ? "no-store" : readerCacheControl);
         return new Response(null, { status: 200, headers: headHeaders });
     }
     // Read mode comes from the verified Gateway (X-Gateway-Read-Mode, never
@@ -357,7 +375,7 @@ async function handle(request, env, requestId) {
     //  - invalid: fail closed — every response becomes direct/no-store with
     //    a loud log; cache-first is never assumed.
     //  - valid + size > threshold: bypass cache-first entirely (direct
-    //    path); no `public, max-age=300` full response.
+    //    path); no `public, max-age=<READER_CACHE_TTL_SECONDS>` full response.
     const threshold = resolveCacheThreshold(env.WORKERS_CACHE_MAX_OBJECT_SIZE_MB);
     let forceDirect = r2Only;
     let invalidThreshold = false;
@@ -514,7 +532,7 @@ async function handle(request, env, requestId) {
         });
     }
     // Full representation. In CACHE_FIRST this is the only Worker-visible
-    // success locally: the response carries `public, max-age=300` below.
+    // success locally: the response carries `public, max-age=<READER_CACHE_TTL_SECONDS>` below.
     // Staging-only: deployed Workers Cache behavior not claimed from
     // local runs — in production the platform cache may store it and
     // slice Range (206) from the cached copy on later requests. In
@@ -525,7 +543,7 @@ async function handle(request, env, requestId) {
     // fail-closed, or R2_ONLY), the full response must NEVER carry the
     // cacheable header — use `no-store` so the cache never fills.
     headers.set("Content-Length", String(object.size));
-    headers.set("Cache-Control", forceDirect || invalidThreshold ? "no-store" : "public, max-age=300");
+    headers.set("Cache-Control", forceDirect || invalidThreshold || !readerTtl.ok ? "no-store" : readerCacheControl);
     // GET only (HEAD returns earlier): always carry the body.
     return new Response(object.body, {
         status: 200,
