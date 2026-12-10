@@ -50,6 +50,10 @@ export default defineConfig({
           DEBUG_GRANT_RENEWAL_LOG: "false",
           // Prod wrangler.jsonc sets "v2" (Phase B); default V1 tests pinned "v1" (V2 tests override).
           GRANT_TOKEN_FORMAT: "v1",
+          // Prod/staging wrangler.jsonc sets 16 MiB/5000 ms (B28 large-file
+          // poll tuning); integration tests pin the 1 MiB/1000 ms code defaults.
+          REVOCATION_POLL_BYTES: "1048576",
+          REVOCATION_POLL_MS: "1000",
           VIAPOST_MEDIA_ENVIRONMENT: "local",
           BACKEND_HMAC_KEYRING: JSON.stringify({ [KEY_ID]: BACKEND_SECRET }),
           GRANT_URL_SIGNING_KEYRING: JSON.stringify({ 7: SIGNING_SECRET }),

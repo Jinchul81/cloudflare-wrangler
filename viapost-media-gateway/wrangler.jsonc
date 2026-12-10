@@ -46,7 +46,9 @@
     "USAGE_SYNC_AUTO_RETRY": "false",
     "OPS_LOG_RETENTION_DAYS": "30",
     "SECURITY_LOG_RETENTION_DAYS": "730",
-    "DEBUG_GRANT_RENEWAL_LOG": "false"
+    "DEBUG_GRANT_RENEWAL_LOG": "false",
+    "REVOCATION_POLL_BYTES": "16777216",
+    "REVOCATION_POLL_MS": "5000"
   },
 
   "durable_objects": {
@@ -146,7 +148,9 @@
         "USAGE_SYNC_AUTO_RETRY": "false",
         "OPS_LOG_RETENTION_DAYS": "30",
         "SECURITY_LOG_RETENTION_DAYS": "730",
-        "DEBUG_GRANT_RENEWAL_LOG": "false"
+        "DEBUG_GRANT_RENEWAL_LOG": "false",
+        "REVOCATION_POLL_BYTES": "16777216",
+        "REVOCATION_POLL_MS": "5000"
       },
       "durable_objects": {
         "bindings": [

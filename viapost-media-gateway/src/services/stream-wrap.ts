@@ -152,26 +152,43 @@ export function wrapStream(
     if (controller.cancelCalled) return;
     controller.cancelCalled = true;
     if (onUpstreamCancel) onUpstreamCancel(reason);
-    // Aborts the pending reader.read() → pump loop's catch/error path →
-    // finalizeOnce, exactly once. Fire-and-forget: DO NOT await here.
+    controller.finalizeOnce("CANCELLED");
+    try {
+      controller.ctrl?.error(reason instanceof Error ? reason : new Error(String(reason ?? "CANCELLED")));
+    } catch {
+      /* ignore */
+    }
+    // Aborts the pending reader.read() → pull guard returns without
+    // enqueue/close/error (finalized already). Fire-and-forget: DO NOT await here.
     reader.cancel(reason as string).catch(() => undefined);
   };
   // Note: `cancelUpstream` must be returned so heartbeat fail-closed can
   // call `reader.cancel()` exactly once, which routes through the wrapper's
   // own cancel/error path. `onUpstreamCancel` is invoked by cancelUpstream.
-  const stream = new ReadableStream<Uint8Array>({
-    async start(c) {
-      controller.ctrl = c;
-      try {
-        for (;;) {
-          if (controller.finalized) break;
-          const { value, done } = await reader.read();
-          if (done) {
-            controller.finalizeOnce("COMPLETED");
-            c.close();
-            return;
-          }
-          if (value) {
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      start(c) {
+        controller.ctrl = c;
+        // B28: do NOT start reading here. pull() is invoked by the
+        // Streams engine only when downstream demand exists
+        // (highWaterMark: 0 → exactly one chunk in flight), giving
+        // O(1) memory regardless of body size.
+      },
+      async pull(c) {
+        try {
+          for (;;) {
+            if (controller.finalized) return;
+            const { value, done } = await reader.read();
+            if (controller.finalized) {
+              reader.cancel().catch(() => undefined);
+              return;
+            }
+            if (done) {
+              controller.finalizeOnce("COMPLETED");
+              c.close();
+              return;
+            }
+            if (!value || value.byteLength === 0) continue;
             // REVOCATION INTERRUPT (Slice 239 / Slice 227 T3): evaluated
             // at chunk boundaries only — after read()/done, BEFORE the
             // byte-cap block, so a revoked chunk is never trimmed-
@@ -188,6 +205,10 @@ export function wrapStream(
                   reason = await shouldInterrupt();
                 } catch {
                   reason = "REVALIDATION_UNAVAILABLE";
+                }
+                if (controller.finalized) {
+                  reader.cancel().catch(() => undefined);
+                  return;
                 }
                 if (reason !== null) {
                   // Abort path (byte-limit emit precedent): the
@@ -253,22 +274,28 @@ export function wrapStream(
             // Slice 239: poll counter increments only after a
             // successful enqueue (mirrors the counting above).
             bytesSinceLastCheck += value.byteLength;
+            // B28: return after exactly one non-empty chunk so the
+            // Streams engine enforces true downstream backpressure.
+            return;
+          }
+        } catch (e) {
+          if (!controller.finalized) {
+            controller.finalizeOnce("UPSTREAM_ERROR");
+            try { c.error(e); } catch { /* ignore */ }
           }
         }
-      } catch (e) {
-        controller.finalizeOnce("UPSTREAM_ERROR");
-        c.error(e);
-      }
+      },
+      async cancel() {
+        try {
+          await reader.cancel();
+        } catch {
+          /* ignore */
+        }
+        controller.finalizeOnce("CANCELLED");
+      },
     },
-    async cancel() {
-      try {
-        await reader.cancel();
-      } catch {
-        /* ignore */
-      }
-      controller.finalizeOnce("CANCELLED");
-    },
-  });
+    { highWaterMark: 0 },
+  );
   return {
     stream,
     cancelUpstream,

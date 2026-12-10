@@ -590,3 +590,78 @@ describe("wrapStream — Slice 239 T3 revocation interrupt hook", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------
+// B28: pull-based backpressure (O(1) memory). The old start(c) pump
+// loop pulled chunks from upstream with zero backpressure, buffering
+// an entire large file in the ReadableStream internal queue and
+// OOM-killing the isolate. wrapStream must pull exactly one chunk
+// per downstream demand signal.
+// ---------------------------------------------------------------------
+describe("wrapStream — B28 pull-based backpressure (O(1) memory)", () => {
+  function makePullSource(state: { chunksPulled: number; upstreamCancelled: boolean }, totalChunks = 200, chunkSize = 1024) {
+    return new ReadableStream<Uint8Array>(
+      {
+        pull(c) {
+          if (state.chunksPulled >= totalChunks) {
+            c.close();
+            return;
+          }
+          state.chunksPulled++;
+          c.enqueue(new Uint8Array(chunkSize));
+        },
+        cancel() {
+          state.upstreamCancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+  }
+
+  it("zero eager buffering before read: pulls exactly 3 chunks for 3 downstream reads, then cancels CANCELLED/3072", async () => {
+    const state = { chunksPulled: 0, upstreamCancelled: false };
+    const onFinalize = vi.fn();
+    const { stream } = wrapStream(makePullSource(state), onFinalize);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(state.chunksPulled).toBe(0);
+    const reader = stream.getReader();
+    for (let i = 0; i < 3; i++) {
+      const res = await reader.read();
+      expect(res.done).toBe(false);
+      expect(res.value!.byteLength).toBe(1024);
+    }
+    // One pull per read — never the whole 200-chunk body.
+    expect(state.chunksPulled).toBe(3);
+    await reader.cancel();
+    expect(onFinalize).toHaveBeenCalledTimes(1);
+    expect(onFinalize.mock.calls[0][0].completion).toBe("CANCELLED");
+    expect(onFinalize.mock.calls[0][0].bytesForwarded).toBe("3072");
+  });
+
+  it("FixedLengthStream + pipeTo bounded backpressure & early cancel", async () => {
+    const state = { chunksPulled: 0, upstreamCancelled: false };
+    const onFinalize = vi.fn();
+    const totalBytes = 200 * 1024;
+    const { stream } = wrapStream(makePullSource(state), onFinalize);
+    const fixed = new FixedLengthStream(totalBytes);
+    const pipePromise = stream.pipeTo(fixed.writable).catch(() => undefined);
+    const reader = fixed.readable.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    const second = await reader.read();
+    expect(second.done).toBe(false);
+    await new Promise((r) => setTimeout(r, 20));
+    // Bounded: pipe plumbing may look ahead a couple of chunks, but
+    // must never drain all 200 chunks into RAM while the consumer stalls.
+    expect(state.chunksPulled).toBeLessThanOrEqual(5);
+    await reader.cancel();
+    // Brief wait for cancel propagation through pipeTo/FixedLengthStream.
+    for (let i = 0; i < 50 && !state.upstreamCancelled; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await pipePromise;
+    expect(state.upstreamCancelled).toBe(true);
+    expect(onFinalize).toHaveBeenCalledTimes(1);
+    expect(onFinalize.mock.calls[0][0].completion).toBe("CANCELLED");
+  });
+});
