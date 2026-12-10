@@ -66,6 +66,13 @@ export interface GrantRecord {
   status: GrantStatus;
   blockReason: BlockReason | null;
   updatedAt: number;
+  /** N2-A (D4 renewal): signing KID that issued this grant. Immutable after
+   *  creation; renewal reuses it (incl. VERIFY_ONLY-retained keys) without
+   *  fresh signing. Absent on pre-N2-A records (legacy V1 replay). */
+  issuanceKid?: number;
+  /** N2-A: exact issued URL bytes, persisted atomically with the grant so
+   *  renewal/Ensure replay returns them verbatim. Absent on legacy records. */
+  issuedUrl?: string;
 }
 
 export interface AllocationResult {

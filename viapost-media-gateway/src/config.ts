@@ -34,6 +34,7 @@ export interface GatewayEnv extends Record<string, unknown> {
   GRANT_SIGNING_KEY_ID?: string;
   GRANT_SIGNING_SECRET?: string;
   GRANT_URL_SIGNING_REVOKED_KEY_IDS?: string;
+  GRANT_URL_SIGNING_VERIFY_ONLY_KEY_IDS?: string;
 
   // Grant lookup (keyring, same rotation model as the other two)
   GRANT_LOOKUP_KEYRING?: string;

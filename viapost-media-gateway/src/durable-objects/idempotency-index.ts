@@ -136,6 +136,17 @@ export class IdempotencyIndexDO extends DurableObject<never> {
     await this.seedAlarm();
   }
 
+  /** N2-A: keep the completed row's expiry (alarm retention clock) aligned
+   *  with an in-place GrantGroup renewal. No-op for non-COMPLETED rows. */
+  renewExpiry(grantFingerprint: string, expiresAtMs: number): void {
+    this.ctx.storage.sql.exec(
+      "UPDATE idempotency_index SET expires_at = ?, updated_at = ? WHERE grant_fingerprint = ? AND state = 'COMPLETED'",
+      expiresAtMs,
+      Date.now(),
+      grantFingerprint,
+    );
+  }
+
   async markFailed(grantFingerprint: string): Promise<void> {
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(

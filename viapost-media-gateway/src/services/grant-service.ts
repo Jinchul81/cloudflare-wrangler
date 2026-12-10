@@ -5,7 +5,7 @@
 import { activeDeliveryVersion, maxGrantsPerGroup, SHARD_COUNT_BY_VERSION, publicHostname, type GatewayEnv } from "../config";
 import { grantLookupFingerprint, calculateShard, requestFingerprint, canonicalJson, hashEffectivePolicy } from "../crypto/fingerprint";
 import { signToken } from "../crypto/grant-token";
-import { signingKeyring, lookupActive } from "../crypto/keyring";
+import { signingKeyring, pickFreshSigningKey, lookupActive } from "../crypto/keyring";
 import { idempotencyStub } from "../durable-objects/idempotency-index";
 import type { ShardAllocatorDO, ReserveResult } from "../durable-objects/shard-allocator";
 import type { GrantGroupDO } from "../durable-objects/grant-group";
@@ -68,12 +68,14 @@ export async function issueGrant(env: GatewayEnv, body: GrantBody): Promise<Allo
     return { status: "CONFLICT", deliveryVersion: 0, shardId: 0, groupId: 0, error: "GRANT_PREVIOUSLY_FAILED" };
   }
   if (claim.status === "COMPLETED" && claim.row) {
-    return completedResult(claim.row);
+    return await renewCompleted(env, index, fingerprint, claim.row, body.expiresAt);
   }
   if (claim.status === "PENDING" && claim.row) {
     // A previous attempt crashed mid-flight (or is still running). Reconcile below
     // using the stored routing if present; otherwise fall through to allocate.
-    if (claim.row.deliveryVersion !== null && claim.row.url) return completedResult(claim.row);
+    if (claim.row.deliveryVersion !== null && claim.row.url) {
+      return await renewCompleted(env, index, fingerprint, claim.row, body.expiresAt);
+    }
   }
 
   const version = activeDeliveryVersion(env);
@@ -136,6 +138,16 @@ export async function issueGrant(env: GatewayEnv, body: GrantBody): Promise<Allo
   if (registered.status === "FENCED") {
     return { status: "CONFLICT", deliveryVersion: version, shardId, groupId, error: "MEDIA_DELETION_FENCED" };
   }
+  // N2-A: sign BEFORE createGrant so issuanceKid + exact issued URL bytes
+  // persist atomically with the grant record (renewal later reuses them
+  // verbatim, incl. a VERIFY_ONLY-retained KID). Fresh signing picks the
+  // first non-VERIFY_ONLY key; VERIFY_ONLY keys are never selected here.
+  const audience = publicHostname(env);
+  const activeKey = pickFreshSigningKey(env);
+  if (!activeKey) throw new Error("GRANT_URL_SIGNING_KEYRING has no non-VERIFY_ONLY signing key");
+  const url = `https://${audience}/${await signToken(activeKey.secret, activeKey.id, { deliveryVersion: version, shardId, groupId, uuid }, audience, body.deliveryFileName)}/${encodeURIComponent(body.deliveryFileName)}`;
+  grant.issuanceKid = activeKey.id;
+  grant.issuedUrl = url;
   const created = await (group as unknown as { createGrant(g: GrantRecord): Promise<{ status: string }> }).createGrant(grant);
   if (created.status === "FENCED") {
     return { status: "CONFLICT", deliveryVersion: version, shardId, groupId, error: "MEDIA_DELETION_FENCED" };
@@ -151,17 +163,50 @@ export async function issueGrant(env: GatewayEnv, body: GrantBody): Promise<Allo
     return { status: "CONFLICT", deliveryVersion: version, shardId, groupId, error: "IDEMPOTENCY_KEY_MISMATCH" };
   }
 
-  const audience = publicHostname(env);
-  const keys = signingKeyring(env);
-  if (keys.length === 0) throw new Error("GRANT_URL_SIGNING_KEYRING is not configured");
-  const activeKey = keys[0];
-  const url = `https://${audience}/${await signToken(activeKey.secret, activeKey.id, { deliveryVersion: version, shardId, groupId, uuid }, audience, body.deliveryFileName)}/${encodeURIComponent(body.deliveryFileName)}`;
-
   await index.complete(fingerprint, { deliveryVersion: version, shardId, groupId, url });
   return { status: "COMPLETED", deliveryVersion: version, shardId, groupId, url };
 }
 
-function completedResult(row: { deliveryVersion: number | null; shardId: number | null; groupId: number | null; url: string | null }): AllocationResult {
+type CompletedRow = { deliveryVersion: number | null; shardId: number | null; groupId: number | null; url: string | null };
+
+/**
+ * N2-A (D4): Ensure replay on a completed grant. When the request carries a
+ * later expiry (renewal threshold reached or naturally expired), extend the
+ * stored GrantGroup expiry in place — same grantId, same URL bytes, same
+ * issuanceKid, no fresh signing — then keep the idempotency row's expiry
+ * clock aligned. Refusals (fence, revoked-family, unusable/removed issuance
+ * KID, non-later expiry) leave the stored result untouched and preserve the
+ * existing V1 replay/admission behavior. A VERIFY_ONLY-retained issuance
+ * KID is eligible precisely because renewal never signs.
+ */
+async function renewCompleted(
+  env: GatewayEnv,
+  index: ReturnType<typeof idempotencyStub>,
+  fingerprint: string,
+  row: CompletedRow,
+  newExpiresAt: string,
+): Promise<AllocationResult> {
+  const completed = completedResult(row);
+  if (row.deliveryVersion === null || row.shardId === null || row.groupId === null || !row.url) return completed;
+  const group = env.GRANT_GROUP.getByName(`v${row.deliveryVersion}:s${row.shardId}:g${row.groupId}`) as unknown as DurableObjectStub<GrantGroupDO>;
+  const stub = group as unknown as {
+    resolveGrant(f: string): Promise<GrantRecord | null>;
+    renewGrant(f: string, e: string): Promise<{ status: string }>;
+  };
+  const stored = await stub.resolveGrant(fingerprint);
+  if (!stored) return completed;
+  if (stored.issuanceKid !== undefined && !signingKeyring(env).some((k) => k.id === stored.issuanceKid)) {
+    return completed; // issuance KID unusable/removed: refuse renewal without replacement
+  }
+  const renewed = await stub.renewGrant(fingerprint, newExpiresAt);
+  if (renewed.status === "RENEWED") {
+    // renewExpiry is sync in the DO; tolerate stub shapes without it.
+    await (index as unknown as { renewExpiry(f: string, ms: number): Promise<void> | void }).renewExpiry(fingerprint, Date.parse(newExpiresAt));
+  }
+  return completed;
+}
+
+function completedResult(row: CompletedRow): AllocationResult {
   return {
     status: "COMPLETED",
     deliveryVersion: row.deliveryVersion ?? 0,

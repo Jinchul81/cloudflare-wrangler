@@ -95,6 +95,11 @@ export function isBackendKeyRevoked(
 export interface SigningKey {
   id: number;
   secret: string;
+  /** N2-A: retained for verification/reuse of already-issued grants only;
+   *  never selected for fresh signing. From
+   *  GRANT_URL_SIGNING_VERIFY_ONLY_KEY_IDS (comma-separated, same parsing
+   *  as the revoked list). */
+  verifyOnly?: boolean;
 }
 
 /**
@@ -107,19 +112,32 @@ export function signingKeyring(env: {
   GRANT_SIGNING_KEY_ID?: string;
   GRANT_SIGNING_SECRET?: string;
   GRANT_URL_SIGNING_REVOKED_KEY_IDS?: string;
+  GRANT_URL_SIGNING_VERIFY_ONLY_KEY_IDS?: string;
 }): SigningKey[] {
   const idFromEnv = env.GRANT_SIGNING_KEY_ID ? Number(env.GRANT_SIGNING_KEY_ID) : 1;
   const activeId = Number.isInteger(idFromEnv) && idFromEnv >= 0 && idFromEnv <= 255 ? idFromEnv : 1;
   const raw = env.GRANT_URL_SIGNING_KEYRING ?? env.GRANT_SIGNING_SECRET;
   const revoked = parseRevokedKeyIds(env.GRANT_URL_SIGNING_REVOKED_KEY_IDS);
+  const verifyOnly = parseRevokedKeyIds(env.GRANT_URL_SIGNING_VERIFY_ONLY_KEY_IDS);
   const map = parseKeyring(raw, String(activeId));
   const keys: SigningKey[] = [];
   for (const [k, secret] of map) {
     const id = Number(k);
-    if (Number.isInteger(id) && id >= 0 && id <= 255 && !revoked.has(String(id))) keys.push({ id, secret });
+    if (Number.isInteger(id) && id >= 0 && id <= 255 && !revoked.has(String(id))) {
+      keys.push({ id, secret, verifyOnly: verifyOnly.has(String(id)) });
+    }
   }
-  if (keys.length === 0 && raw && !revoked.has(String(activeId))) keys.push({ id: activeId, secret: raw });
+  if (keys.length === 0 && raw && !revoked.has(String(activeId))) {
+    keys.push({ id: activeId, secret: raw, verifyOnly: verifyOnly.has(String(activeId)) });
+  }
   return keys;
+}
+
+/** N2-A: the only key fresh issuance may sign with — the first retained key
+ *  that is not VERIFY_ONLY. Undefined when every retained key is verify-only
+ *  (renewal of already-issued grants never needs this). */
+export function pickFreshSigningKey(env: Parameters<typeof signingKeyring>[0]): SigningKey | undefined {
+  return signingKeyring(env).find((k) => !k.verifyOnly);
 }
 
 /**

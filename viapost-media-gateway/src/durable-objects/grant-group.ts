@@ -892,6 +892,41 @@ export class GrantGroupDO extends DurableObject<never> {
     return grant ? grant.status : null;
   }
 
+  /**
+   * N2-A (D4): in-place expiry renewal in ONE transaction. Only `expiresAt`
+   * (and status ACTIVE↔EXPIRED) may change — grantId (uuid), issuedUrl bytes
+   * and issuanceKid are preserved untouched, and no signing occurs, so a
+   * VERIFY_ONLY-retained issuance KID remains eligible. Fence and
+   * revoked-family statuses refuse; a non-future target refuses; a target
+   * not later than the stored expiry is UNCHANGED (never shortens).
+   */
+  async renewGrant(
+    grantFingerprint: string,
+    newExpiresAt: string,
+    nowMs?: number,
+  ): Promise<{ status: "RENEWED" | "UNCHANGED" | "NOT_FOUND" | "FENCED" | "NOT_ELIGIBLE" | "INVALID_EXPIRY"; grant: GrantRecord | null }> {
+    const result = this.ctx.storage.transactionSync(() => {
+      const now = nowMs ?? Date.now();
+      const grant = this.grants.get(grantFingerprint);
+      if (!grant) return { status: "NOT_FOUND" as const, grant: null };
+      if (this.deletionFenceRow(grant.mediaFileId)) return { status: "FENCED" as const, grant: { ...grant } };
+      if (grant.status !== "ACTIVE" && grant.status !== "EXPIRED") {
+        return { status: "NOT_ELIGIBLE" as const, grant: { ...grant } };
+      }
+      const target = Date.parse(newExpiresAt);
+      if (!Number.isFinite(target) || target <= now) return { status: "INVALID_EXPIRY" as const, grant: { ...grant } };
+      const stored = grant.expiresAt ? Date.parse(grant.expiresAt) : NaN;
+      if (Number.isFinite(stored) && target <= stored) return { status: "UNCHANGED" as const, grant: { ...grant } };
+      grant.expiresAt = newExpiresAt;
+      grant.status = "ACTIVE";
+      grant.updatedAt = now;
+      this.mutate("grant_renewed", grant);
+      return { status: "RENEWED" as const, grant: { ...grant } };
+    });
+    if (result.status === "RENEWED") await this.seedAlarm();
+    return result;
+  }
+
   async revokeGrant(grantFingerprint: string): Promise<boolean> {
     const result = this.ctx.storage.transactionSync(() => {
       const grant = this.grants.get(grantFingerprint);
