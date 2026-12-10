@@ -1,5 +1,5 @@
-// B23/B25: Gateway outward public media responses emit
-// `public, max-age=<BROWSER_CACHE_TTL_SECONDS>` + ETag so both the browser
+// B23/B25/B27: Gateway outward public media responses emit
+// `public, max-age=<BROWSER_CACHE_TTL_SECONDS>, immutable` + ETag so both the browser
 // and Gateway Workers Caching (`cache.enabled: true`,
 // `cross_version_cache: true`) can cache immutable media (`cf-cache-status:
 // HIT` at the edge). Reader's internal `cf-cache-status` is never leaked
@@ -87,14 +87,15 @@ describe("B23 Gateway Browser Cache-Control", () => {
     origMode = undefined;
   });
 
-  it("public GET 200 emits public, max-age=<test binding 300> + ETag, no leaked cf-cache-status", async () => {
+  it("public GET 200 emits public, max-age=300, immutable + ETag + content-length, no leaked cf-cache-status", async () => {
     const url = await issueUrl();
     const res = await SELF.fetch(url);
     expect(res.status).toBe(200);
-    expect(res.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=300, immutable");
     expect(res.headers.get("etag")).toBeTruthy();
     expect(res.headers.get("cf-cache-status")).toBeNull();
-    await res.arrayBuffer();
+    expect(res.headers.get("content-length")).toBe("32");
+    expect((await res.arrayBuffer()).byteLength).toBe(32);
   });
 
   it("overridden BROWSER_CACHE_TTL_SECONDS=14400 is emitted on 200", async () => {
@@ -102,23 +103,66 @@ describe("B23 Gateway Browser Cache-Control", () => {
     const url = await issueUrl();
     const res = await SELF.fetch(url);
     expect(res.status).toBe(200);
-    expect(res.headers.get("cache-control")).toBe("public, max-age=14400");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=14400, immutable");
     expect(res.headers.get("etag")).toBeTruthy();
-    await res.arrayBuffer();
+    expect(res.headers.get("content-length")).toBe("32");
+    expect((await res.arrayBuffer()).byteLength).toBe(32);
   });
 
-  it("public GET 206 (R2_ONLY range) emits public, max-age=<ttl> + ETag", async () => {
+  it("public GET 206 (R2_ONLY range) emits public, max-age=300, immutable + content-length", async () => {
     origMode = setEnv("MEDIA_READ_MODE", "R2_ONLY");
     const url = await issueUrl();
     const res = await SELF.fetch(url, { headers: { Range: "bytes=0-9" } });
     expect(res.status).toBe(206);
-    expect(res.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=300, immutable");
     expect(res.headers.get("etag")).toBeTruthy();
     expect(res.headers.get("cf-cache-status")).toBeNull();
-    await res.arrayBuffer();
+    expect(res.headers.get("content-length")).toBe("10");
+    expect((await res.arrayBuffer()).byteLength).toBe(10);
   });
 
-  it("conditional GET 304 emits public, max-age=<ttl> + ETag", async () => {
+  it("public HEAD 200 emits public, max-age=300, immutable + content-length", async () => {
+    const url = await issueUrl();
+    const res = await SELF.fetch(url, { method: "HEAD" });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("public, max-age=300, immutable");
+    expect(res.headers.get("content-length")).toBe("32");
+  });
+
+  it("zero-byte GET 200 emits content-length 0, immutable, empty body", async () => {
+    const bucket = (env as unknown as { MEDIA_BUCKET: R2Bucket }).MEDIA_BUCKET;
+    await bucket.put("user/t/b23-empty.mp4", new Uint8Array(0), { httpMetadata: { contentType: "video/mp4" } });
+    const emptyUuid = "550e8400-e29b-41d4-a716-446655440002";
+    const body = JSON.stringify({
+      idempotencyKey: emptyUuid,
+      uuid: emptyUuid,
+      mediaFileId: "media-b23-empty",
+      r2ObjectKey: "user/t/b23-empty.mp4",
+      deliveryFileName: "b23-empty.mp4",
+      fileSizeBytes: "0",
+      contentType: "video/mp4",
+      etag: null,
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      accessMode: "PROVIDER_FETCH",
+      methods: ["GET", "HEAD"],
+      deliveryId: "delivery-b23-empty",
+      generation: 1,
+      tenantId: "tenant-b23",
+      platformPolicyRevision: 1,
+      tenantPolicyVersion: 1,
+      effectivePolicy: { providerGrantTtlSeconds: 7200 },
+    });
+    const issued = await SELF.fetch(await sign("/_internal/v1/grants/ensure", "POST", emptyUuid, body));
+    expect(issued.status).toBe(200);
+    const url = ((await issued.json()) as { url: string }).url;
+    const res = await SELF.fetch(url);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("public, max-age=300, immutable");
+    expect(res.headers.get("content-length")).toBe("0");
+    expect((await res.arrayBuffer()).byteLength).toBe(0);
+  });
+
+  it("conditional GET 304 emits public, max-age=300, immutable + ETag", async () => {
     const url = await issueUrl();
     const first = await SELF.fetch(url);
     expect(first.status).toBe(200);
@@ -127,7 +171,7 @@ describe("B23 Gateway Browser Cache-Control", () => {
     await first.arrayBuffer();
     const res = await SELF.fetch(url, { headers: { "If-None-Match": etag! } });
     expect(res.status).toBe(304);
-    expect(res.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=300, immutable");
     expect(res.headers.get("etag")).toBe(etag);
   });
 

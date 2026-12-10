@@ -154,8 +154,8 @@ export async function proxyToReader(
 }
 
 /**
- * V2 §6.9 Browser Cache Policy (B25): outward Gateway media responses emit
- * `public, max-age=<BROWSER_CACHE_TTL_SECONDS>` (4h default, 14400) + ETag
+ * V2 §6.9 Browser Cache Policy (B25/B27): outward Gateway media responses emit
+ * `public, max-age=<BROWSER_CACHE_TTL_SECONDS>, immutable` (4h default, 14400) + ETag
  * (conditional GET revalidates / 304 short-circuits the stream), so both
  * browser cache and Gateway Workers Caching (`cache.enabled: true`,
  * `cross_version_cache: true`) can cache immutable media and serve
@@ -170,7 +170,7 @@ export function browserCacheHeaders(
 ): HeadersInit {
   const headers = new Headers();
   if (etag) headers.set("ETag", etag);
-  headers.set("Cache-Control", `public, max-age=${maxAgeSeconds}`);
+  headers.set("Cache-Control", `public, max-age=${maxAgeSeconds}, immutable`);
   return headers;
 }
 

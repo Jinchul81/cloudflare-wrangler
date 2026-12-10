@@ -734,7 +734,7 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
         }));
       if (preflight.status === 304) {
         const etag = preflight.headers.get("etag");
-        // V2 §6.9 Browser Cache: public, max-age=<BROWSER_CACHE_TTL_SECONDS> + ETag.
+        // V2 §6.9 Browser Cache: public, max-age=<BROWSER_CACHE_TTL_SECONDS>, immutable + ETag.
         // Reader's `public, max-age=<READER_CACHE_TTL_SECONDS>` is NOT forwarded.
         const headers = new Headers(browserCacheHeaders(etag, browserCacheTtlSeconds(env)));
         headers.set("X-Content-Type-Options", "nosniff");
@@ -1122,7 +1122,7 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
     const v = readerResponse.headers.get(name);
     if (v !== null) headers.set(name, v);
   }
-  // V2 §6.9 Browser Cache: public, max-age=<BROWSER_CACHE_TTL_SECONDS> + ETag.
+  // V2 §6.9 Browser Cache: public, max-age=<BROWSER_CACHE_TTL_SECONDS>, immutable + ETag.
   // Do NOT forward Reader's `public, max-age=<READER_CACHE_TTL_SECONDS>`.
   for (const [name, value] of new Headers(browserCacheHeaders(headers.get("etag"), browserCacheTtlSeconds(env))).entries()) {
     headers.set(name, value);
@@ -1394,6 +1394,23 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
         },
       );
       cancelUpstream = wrapped.cancelUpstream;
+      // B27: Cloudflare ignores a manual Content-Length on a Response
+      // backed by a generic ReadableStream (falls back to chunked). A
+      // FixedLengthStream body preserves Content-Length. Only 200/206
+      // with a parseable non-negative safe-integer length take this path;
+      // everything else keeps the plain wrapped stream unchanged.
+      if ((readerResponse.status === 200 || readerResponse.status === 206) && typeof FixedLengthStream === "function") {
+        const clRaw = readerResponse.headers.get("Content-Length")?.trim() ?? null;
+        if (clRaw !== null && /^\d+$/.test(clRaw)) {
+          const fixedLen = Number(clRaw);
+          if (Number.isSafeInteger(fixedLen) && fixedLen >= 0) {
+            const fixed = new FixedLengthStream(fixedLen);
+            const pipePromise = wrapped.stream.pipeTo(fixed.writable).catch(() => undefined);
+            ctx?.waitUntil(pipePromise);
+            return new Response(fixed.readable, { status: readerResponse.status, headers });
+          }
+        }
+      }
       return new Response(wrapped.stream, { status: readerResponse.status, headers });
     } catch {
       void finalizeOnce({ reservationId: reservationMade ? reservationId : "unreserved", bytesForwarded: "0", completion: "UNCERTAIN" }).catch(() => undefined);

@@ -69,7 +69,7 @@ export interface GatewayEnv extends Record<string, unknown> {
   READER_CACHE_SCHEMA_VERSION?: string;
   ACTIVE_DELIVERY_VERSION?: string;
   MAX_GRANT_TTL_SECONDS?: string;
-  // B23/B25 (V2 §6.9 Browser Cache Policy): outward `public, max-age=<this>`.
+  // B23/B25/B27 (V2 §6.9 Browser Cache Policy): outward `public, max-age=<this>, immutable`.
   BROWSER_CACHE_TTL_SECONDS?: string;
   AUTH_CLOCK_SKEW_SECONDS?: string;
   MAX_GRANTS_PER_GROUP?: string;
