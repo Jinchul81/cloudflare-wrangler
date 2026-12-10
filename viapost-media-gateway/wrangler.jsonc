@@ -131,7 +131,7 @@
         ]
       },
       "services": [
-        { "binding": "MEDIA_READER", "service": "viapost-media-reader" }
+        { "binding": "MEDIA_READER", "service": "viapost-media-reader-staging" }
       ],
       "r2_buckets": [
         {

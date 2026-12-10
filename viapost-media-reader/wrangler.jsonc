@@ -36,5 +36,16 @@
     "issues": {
       "enabled": true
     }
+  },
+
+  "env": {
+    "staging": {
+      "r2_buckets": [
+        {
+          "binding": "MEDIA_BUCKET",
+          "bucket_name": "viapost-media-dev"
+        }
+      ]
+    }
   }
 }
