@@ -555,6 +555,14 @@ async function handlePublic(request: Request, env: GatewayEnv, ctx: ExecutionCon
     void startedAt;
     void logEvent;
     if (!grant) return jsonError(404, "INVALID_GRANT");
+    // B1: strict token↔grant kid binding. When the stored grant carries its
+    // issuanceKid (all newly issued grants), the presented token must have
+    // been signed under exactly that key — a valid signature under a
+    // different retained ring key is not this grant's issuance binding and
+    // fails closed as an invalid-grant token (401, mirroring the
+    // INVALID_SIGNATURE denial above). Legacy records without issuanceKid
+    // keep V1 behavior and are not rejected here.
+    if (grant.issuanceKid !== undefined && grant.issuanceKid !== signingKeyId) return jsonError(401, "INVALID_GRANT");
     if (grant.deliveryFileName !== fileName) return jsonError(404, "INVALID_GRANT");
     if (grant.status === "EXPIRED") return jsonError(410, "GRANT_EXPIRED");
     // Slice 259 (Task 6 / W3) entry tombstone read: after grant resolution
