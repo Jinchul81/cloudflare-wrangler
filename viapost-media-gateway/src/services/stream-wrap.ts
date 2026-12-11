@@ -120,6 +120,12 @@ export function wrapStream(
     fixedLength?: number;
     /** Registers the internal pump promise with ExecutionContext.waitUntil. */
     waitUntil?: (p: Promise<unknown>) => void;
+    /**
+     * V2: hard streaming deadline (ms). On expiry the stream is aborted
+     * locally (no DO RPCs during streaming) and onFinalize fires exactly
+     * once with completion "CANCELLED". Applies to both paths.
+     */
+    maxStreamDurationMs?: number;
   } = {},
 ): {
   stream: ReadableStream<Uint8Array>;
@@ -198,6 +204,7 @@ export function wrapStream(
       if (controller.finalized) return;
       controller.finalized = true;
       clearPollTimer();
+      if (deadlineTimer !== null) { clearTimeout(deadlineTimer); deadlineTimer = null; }
       try { streamSpan?.end(); } catch { /* ignore */ }
       const res = onFinalize({
         reservationId,
@@ -247,6 +254,16 @@ export function wrapStream(
       const err = reason instanceof Error ? reason : new Error(String(reason ?? "CANCELLED"));
       abortController.abort(err);
     };
+    // V2 deadline abort: local timer only, zero DO RPCs while streaming.
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+    if (opts.maxStreamDurationMs !== undefined && Number.isFinite(opts.maxStreamDurationMs) && opts.maxStreamDurationMs >= 0) {
+      deadlineTimer = setTimeout(() => {
+        if (controller.finalized) return;
+        interruptedCompletion = "CANCELLED";
+        finalizeZeroCopy("CANCELLED");
+        abortController.abort(new Error("MAX_STREAM_DURATION_EXCEEDED"));
+      }, opts.maxStreamDurationMs);
+    }
     upstream
       .pipeTo(fixed.writable, { signal: abortController.signal })
       .then(() => { finalizeZeroCopy("COMPLETED"); }, () => { finalizeZeroCopy(interruptedCompletion ?? "CANCELLED"); })

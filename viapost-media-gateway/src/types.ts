@@ -28,6 +28,8 @@ export interface GrantBody {
    * validateGrantBody/grant-service/fingerprint alongside this field.
    */
   authenticatedUserId?: string;
+  /** V2: canonical owner UUID; falls back to authenticatedUserId. Required. */
+  ownerUserId?: string;
   tenantPolicyVersion?: number;
   policyVersion?: number;
   platformPolicyRevision?: number;
@@ -157,6 +159,19 @@ export interface FinalizeDeletionAck {
 
 /** HTTP op suffixes for the three deletion routes (Slice 251, Task 4). */
 export type DeletionOp = "begin" | "drain" | "finalize";
+
+/** Backwards-compatible EnsureGrant response (Backend contract). */
+export interface EnsureGrantResponse {
+  grantId: string;
+  url: string;
+  expiresAt: string;
+  accessType: string;
+  reused: boolean;
+  renewed: boolean;
+  deliveryVersion: 2;
+  shardId: null;
+  groupId: null;
+}
 
 /** Validated W1/W2/W2b request body (wire DTO, Slice 229 §Worker Signal Contract). */
 export interface DeletionBody {

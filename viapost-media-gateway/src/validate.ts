@@ -39,6 +39,12 @@ export function validateGrantBody(body: unknown, idempotencyKey: string): { ok: 
   if (typeof b.deliveryId !== "string" || !b.deliveryId) return { ok: false, code: "INVALID_GRANT" };
   if (!Number.isSafeInteger(b.generation) || (b.generation as number) < 1) return { ok: false, code: "INVALID_GRANT" };
   if (typeof b.tenantId !== "string" || !b.tenantId) return { ok: false, code: "INVALID_GRANT" };
+  // V2: owner identity (canonical UUID) — ownerUserId preferred, legacy
+  // authenticatedUserId fallback. Missing/invalid fails 400 (pure V2 has
+  // no tenant-wide bucket fallback).
+  const rawOwner = b.ownerUserId ?? b.authenticatedUserId;
+  if (typeof rawOwner !== "string" || !isCanonicalUuidV4(rawOwner)) return { ok: false, code: "INVALID_OWNER_USER_ID" };
+  const ownerUserId = rawOwner.toLowerCase();
   const providerId = b.providerId;
   if (providerId !== undefined && providerId !== null && (typeof providerId !== "string" || !providerId)) return { ok: false, code: "INVALID_GRANT" };
   const providerByteBudget = b.providerByteBudget;
@@ -65,6 +71,7 @@ export function validateGrantBody(body: unknown, idempotencyKey: string): { ok: 
       providerId: (providerId as string | null | undefined) ?? undefined,
       providerByteBudget: (providerByteBudget as string | null | undefined) ?? undefined,
       authenticatedUserId: typeof b.authenticatedUserId === "string" && b.authenticatedUserId ? (b.authenticatedUserId as string) : undefined,
+      ownerUserId,
       policyVersion: typeof b.policyVersion === "number" ? b.policyVersion : undefined,
       platformPolicyRevision: typeof b.platformPolicyRevision === "number" ? b.platformPolicyRevision : undefined,
       effectivePolicyHash: typeof b.effectivePolicyHash === "string" ? b.effectivePolicyHash : undefined,

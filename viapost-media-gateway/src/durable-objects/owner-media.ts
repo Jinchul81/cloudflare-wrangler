@@ -108,7 +108,7 @@ export interface AdmitGrantArgs {
   nowMs?: number; leaseTtlMs?: number; maxStreamDurationMs?: number; forceRollback?: boolean;
 }
 export type AdmitGrantResult =
-  | { status: "ADMITTED"; reservationId: string; usageRevision: number }
+  | { status: "ADMITTED"; reservationId: string; usageRevision: number; objectKey: string; sizeBytes: number; tenantId: string }
   | { status: "REJECTED"; reason: "ALREADY_SETTLED" | "MEDIA_DELETED" | "GRANT_NOT_FOUND" | "GRANT_NOT_ACTIVE" | "METADATA_MISMATCH" | "CONCURRENCY_LIMIT" | "QUOTA_EXCEEDED" };
 
 // P0-10 lease/duration constants. Canonical values are P0-03 inputs
@@ -866,7 +866,8 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
       const now = args.nowMs ?? Date.now();
       if (this.isSettled(args.streamId)) return { status: "REJECTED", reason: "ALREADY_SETTLED" } as const;
       if (this.activeRow(args.streamId)) {
-        return { status: "ADMITTED", reservationId: args.streamId, usageRevision: this.dayRow()?.revision ?? 0 } as const;
+        const existingGrant = this.grantRowLocked(args.grantId);
+        return { status: "ADMITTED", reservationId: args.streamId, usageRevision: this.dayRow()?.revision ?? 0, objectKey: existingGrant?.objectKey ?? "", sizeBytes: existingGrant?.sizeBytes ?? 0, tenantId: existingGrant?.tenantId ?? "" } as const;
       }
       const grant = this.grantRowLocked(args.grantId);
       const mediaId = grant?.mediaId ?? args.mediaId;
@@ -899,7 +900,7 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
         args.streamId, grant.mediaId, accessType, expectedBytes,
         now + (args.leaseTtlMs ?? STREAM_LEASE_TTL_MS), now + (args.maxStreamDurationMs ?? MAX_STREAM_DURATION_MS),
       );
-      return { status: "ADMITTED", reservationId: args.streamId, usageRevision: day.revision } as const;
+      return { status: "ADMITTED", reservationId: args.streamId, usageRevision: day.revision, objectKey: grant.objectKey, sizeBytes: grant.sizeBytes, tenantId: grant.tenantId } as const;
     });
     if (result.status === "ADMITTED") await this.seedAlarm();
     return result;
