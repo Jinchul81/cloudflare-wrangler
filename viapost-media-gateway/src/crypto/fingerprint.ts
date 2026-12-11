@@ -1,10 +1,5 @@
-// Grant lookup fingerprint + request fingerprint (contract §7).
-import { hmacPrefixedHex, sha256Hex, bytesToHex } from "./hash";
-
-/** HMAC-SHA256(GRANT_LOOKUP_KEY, "viapost-grant-index-v1" || UUID) — hex. Raw UUID is never a primary key. */
-export function grantLookupFingerprint(lookupKey: string, uuid: string): Promise<string> {
-  return hmacPrefixedHex(lookupKey, "viapost-grant-index-v1", uuid);
-}
+// Request fingerprint (contract §7).
+import { sha256Hex, bytesToHex } from "./hash";
 
 /** Deterministic shard bucket for the Idempotency Index DO (depends only on UUID → version-independent). */
 export async function idempotencyShardIndex(uuid: string, shardCount: number): Promise<number> {

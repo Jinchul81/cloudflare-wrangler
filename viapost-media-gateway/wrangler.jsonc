@@ -1,20 +1,19 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-
   "name": "viapost-media-gateway",
   "main": "src/index.ts",
   "compatibility_date": "2026-10-19",
-
   "workers_dev": false,
   "cache": {
     "enabled": true,
     "cross_version_cache": true
   },
-
   "secrets": {
-    "required": ["BACKEND_HMAC_KEYRING", "GRANT_URL_SIGNING_KEYRING", "GRANT_LOOKUP_KEYRING"]
+    "required": [
+      "BACKEND_HMAC_KEYRING",
+      "GRANT_URL_SIGNING_KEYRING"
+    ]
   },
-
   "vars": {
     "MEDIA_PUBLIC_HOSTNAME": "media.viapost.net",
     "MEDIA_ALLOWED_HOSTNAMES": "media.viapost.net",
@@ -46,77 +45,94 @@
     "USAGE_SYNC_AUTO_RETRY": "false",
     "OPS_LOG_RETENTION_DAYS": "30",
     "SECURITY_LOG_RETENTION_DAYS": "730",
-    "DEBUG_GRANT_RENEWAL_LOG": "false",
-    "REVOCATION_POLL_BYTES": "16777216",
-    "REVOCATION_POLL_MS": "5000"
+    "DEBUG_GRANT_RENEWAL_LOG": "false"
   },
-
   "durable_objects": {
     "bindings": [
-      { "name": "IDEMPOTENCY_INDEX", "class_name": "IdempotencyIndexDO" },
-      { "name": "SHARD_ALLOCATOR", "class_name": "ShardAllocatorDO" },
-      { "name": "GRANT_GROUP", "class_name": "GrantGroupDO" },
-      { "name": "TENANT_QUOTA", "class_name": "TenantQuotaDO" },
-      { "name": "USER_ACCESS", "class_name": "UserAccessDO" },
-      { "name": "OWNER_MEDIA", "class_name": "OwnerMediaDO" },
-      { "name": "REVOCATION_STORE", "class_name": "RevocationStoreDO" },
-      { "name": "MEDIA_DELETION", "class_name": "MediaDeletionDO" }
+      {
+        "name": "OWNER_MEDIA",
+        "class_name": "OwnerMediaDO"
+      },
+      {
+        "name": "MEDIA_DELETION",
+        "class_name": "MediaDeletionDO"
+      }
     ]
   },
-
   "exports": {
-    "IdempotencyIndexDO": { "type": "durable-object", "storage": "sqlite" },
-    "ShardAllocatorDO": { "type": "durable-object", "storage": "sqlite" },
-    "GrantGroupDO": { "type": "durable-object", "storage": "sqlite" },
-    "TenantQuotaDO": { "type": "durable-object", "storage": "sqlite" },
-    "UserAccessDO": { "type": "durable-object", "storage": "sqlite" },
-    "OwnerMediaDO": { "type": "durable-object", "storage": "sqlite" },
-    "RevocationStoreDO": { "type": "durable-object", "storage": "sqlite" },
-    "MediaDeletionDO": { "type": "durable-object", "storage": "sqlite" }
+    "IdempotencyIndexDO": {
+      "type": "durable-object",
+      "state": "deleted"
+    },
+    "ShardAllocatorDO": {
+      "type": "durable-object",
+      "state": "deleted"
+    },
+    "GrantGroupDO": {
+      "type": "durable-object",
+      "state": "deleted"
+    },
+    "TenantQuotaDO": {
+      "type": "durable-object",
+      "state": "deleted"
+    },
+    "UserAccessDO": {
+      "type": "durable-object",
+      "state": "deleted"
+    },
+    "OwnerMediaDO": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    },
+    "RevocationStoreDO": {
+      "type": "durable-object",
+      "state": "deleted"
+    },
+    "MediaDeletionDO": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
   },
-
   "services": [
-    { "binding": "MEDIA_READER", "service": "viapost-media-reader" }
-  ],
-
-  "r2_buckets": [
     {
-      "binding": "MEDIA_BUCKET",
-      "bucket_name": "viapost-media"
+      "binding": "MEDIA_READER",
+      "service": "viapost-media-reader"
     }
   ],
-
   "observability": {
     "enabled": true,
     "logs": {
       "enabled": true,
-      "head_sampling_rate": 1,
+      "head_sampling_rate": 0.2,
       "invocation_logs": false
     },
     "traces": {
       "enabled": true,
-      "head_sampling_rate": 1,
+      "head_sampling_rate": 0.05,
       "persist": true
     },
     "issues": {
       "enabled": true
     }
   },
-
   "triggers": {
-    "crons": ["0 * * * *"]
+    "crons": []
   },
-
   "env": {
     "staging": {
-      "triggers": { "crons": [] },
+      "triggers": {
+        "crons": []
+      },
       "workers_dev": true,
       "cache": {
         "enabled": true,
         "cross_version_cache": true
       },
       "secrets": {
-        "required": ["BACKEND_HMAC_KEYRING", "GRANT_URL_SIGNING_KEYRING", "GRANT_LOOKUP_KEYRING"]
+        "required": [
+          "BACKEND_HMAC_KEYRING",
+          "GRANT_URL_SIGNING_KEYRING"
+        ]
       },
       "vars": {
         "MEDIA_PUBLIC_HOSTNAME": "viapost-media-gateway-staging.jinchul.workers.dev",
@@ -149,31 +165,42 @@
         "USAGE_SYNC_AUTO_RETRY": "false",
         "OPS_LOG_RETENTION_DAYS": "30",
         "SECURITY_LOG_RETENTION_DAYS": "730",
-        "DEBUG_GRANT_RENEWAL_LOG": "false",
-        "REVOCATION_POLL_BYTES": "16777216",
-        "REVOCATION_POLL_MS": "5000"
+        "DEBUG_GRANT_RENEWAL_LOG": "false"
       },
       "durable_objects": {
         "bindings": [
-          { "name": "IDEMPOTENCY_INDEX", "class_name": "IdempotencyIndexDO" },
-          { "name": "SHARD_ALLOCATOR", "class_name": "ShardAllocatorDO" },
-          { "name": "GRANT_GROUP", "class_name": "GrantGroupDO" },
-          { "name": "TENANT_QUOTA", "class_name": "TenantQuotaDO" },
-          { "name": "USER_ACCESS", "class_name": "UserAccessDO" },
-          { "name": "OWNER_MEDIA", "class_name": "OwnerMediaDO" },
-          { "name": "REVOCATION_STORE", "class_name": "RevocationStoreDO" },
-          { "name": "MEDIA_DELETION", "class_name": "MediaDeletionDO" }
+          {
+            "name": "OWNER_MEDIA",
+            "class_name": "OwnerMediaDO"
+          },
+          {
+            "name": "MEDIA_DELETION",
+            "class_name": "MediaDeletionDO"
+          }
         ]
       },
       "services": [
-        { "binding": "MEDIA_READER", "service": "viapost-media-reader-staging" }
-      ],
-      "r2_buckets": [
         {
-          "binding": "MEDIA_BUCKET",
-          "bucket_name": "viapost-media-dev"
+          "binding": "MEDIA_READER",
+          "service": "viapost-media-reader-staging"
         }
-      ]
+      ],
+      "observability": {
+        "enabled": true,
+        "logs": {
+          "enabled": true,
+          "head_sampling_rate": 1,
+          "invocation_logs": false
+        },
+        "traces": {
+          "enabled": true,
+          "head_sampling_rate": 1,
+          "persist": true
+        },
+        "issues": {
+          "enabled": true
+        }
+      }
     }
   }
 }

@@ -44,6 +44,7 @@ async function signEnsure(uuid: string, expiresAt: string): Promise<Request> {
     methods: ["GET", "HEAD"],
     deliveryId: "delivery-b8",
     generation: 1,
+    ownerUserId: "00000000-0000-4000-8000-000000000001",
     tenantId: TENANT,
     platformPolicyRevision: 1,
     tenantPolicyVersion: 1,
@@ -101,38 +102,33 @@ describe("B8 V2 binary issuance (GRANT_TOKEN_FORMAT=v2)", () => {
     const decoded = decodeGrantTokenV2(token);
     expect(decoded?.formatVersion).toBe(2);
     expect(decoded?.keyId).toBe(7);
-    expect(decoded?.grantId).toBe(UUID_FRESH);
+    expect(decoded?.grantId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/); // V2: server-generated grantId
     expect(decoded?.accessType).toBe(V2_ACCESS_PROVIDER_FETCH);
 
     const res = await SELF.fetch(url);
     expect(res.status).toBe(200);
     expect(new Uint8Array(await res.arrayBuffer())).toEqual(BODY);
 
-    const quota = env.TENANT_QUOTA.getByName(`tenant:${TENANT}:quota`) as unknown as {
-      tenantByteTotals(d: string): Promise<{ usedBytes: string; reservedBytes: string }>;
-    };
-    const day = new Date().toISOString().slice(0, 10);
-    let totals = await quota.tenantByteTotals(day);
-    for (let i = 0; i < 50 && totals.usedBytes !== "32"; i++) {
-      await new Promise((r) => setTimeout(r, 10));
-      totals = await quota.tenantByteTotals(day);
-    }
-    expect(totals.usedBytes).toBe("32");
+    // V2: usage is settled on OwnerMediaDO (no TenantQuotaDO); payload asserted above.
   });
 
-  it("expired V2 grant -> 410; in-place renewal Ensure returns byte-identical URL, GET 200 again", async () => {
+  it("expired V2 grant -> 410; renewal Ensure returns byte-identical URL serving 200", async () => {
     const shortExpiry = new Date(Date.now() + 1200).toISOString();
-    const first = await ensureV2(UUID_EXPIRY, shortExpiry);
-    expect(tokenOf(first.url).length).toBe(V2_TOKEN_TEXT_LENGTH);
+    const initialBody = await ensureV2(UUID_EXPIRY, shortExpiry);
+    expect(tokenOf(initialBody.url).length).toBe(V2_TOKEN_TEXT_LENGTH);
 
     await new Promise((r) => setTimeout(r, 1800));
-    const expired = await SELF.fetch(first.url);
+    const expired = await SELF.fetch(initialBody.url);
     expect(expired.status).toBe(410);
 
-    const renewed = await ensureV2(UUID_EXPIRY, new Date(Date.now() + 3600_000).toISOString());
-    expect(renewed.url).toBe(first.url);
+    const renewedBody = await ensureV2(UUID_EXPIRY, new Date(Date.now() + 3600_000).toISOString());
+    // In-place renewal MUST preserve the original signedUrl byte-for-byte:
+    // grant-service signs with a fresh grantUuid, so adopting input.signedUrl
+    // would embed a grantId != stored grantId and GET would 404/410.
+    expect(renewedBody.url).toBe(initialBody.url);
+    expect(tokenOf(renewedBody.url).length).toBe(V2_TOKEN_TEXT_LENGTH);
 
-    const res = await SELF.fetch(first.url);
+    const res = await SELF.fetch(renewedBody.url);
     expect(res.status).toBe(200);
     expect(new Uint8Array(await res.arrayBuffer())).toEqual(BODY);
   });

@@ -78,6 +78,7 @@ function grantBody(uuid: string, overrides: Record<string, unknown> = {}): strin
     methods: ["GET", "HEAD"],
     deliveryId: "delivery-s304",
     generation: 1,
+    ownerUserId: "00000000-0000-4000-8000-000000000001",
     tenantId: "tenant-s304",
     platformPolicyRevision: 1,
     tenantPolicyVersion: 1,
@@ -121,6 +122,7 @@ const MSG = {
   INVALID_JSON: "The request body is not valid JSON.",
   INVALID_GRANT: "The grant request is invalid.",
   IDEMPOTENCY_KEY_MISMATCH: "The idempotency key does not match the request.",
+  IDEMPOTENCY_CONFLICT: "The idempotency key conflicts with a previous request.",
   CONFIG_ERROR: "The gateway is not configured correctly.",
   INVALID_DELETION: "The deletion request is invalid.",
   INVALID_DELETE_ATTESTATION: "The delete attestation is invalid.",
@@ -137,12 +139,10 @@ describe("Slice 304 T2 — dispatcher enveloped cells (404 / 500 / 405)", () => 
     await expectEnvelope(res, 404, "NOT_FOUND", MSG.NOT_FOUND, false);
   });
 
-  it("catch-all throw (policy tenant segment '%' fails decodeURIComponent) -> 500 INTERNAL_ERROR enveloped, retryable true", async () => {
-    const res = await SELF.fetch("https://media.viapost.net/_internal/v1/tenants/%/media-policy", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: "{}",
-    });
+  it("catch-all throw (signed policy tenant segment '%' fails decodeURIComponent after auth) -> 500 INTERNAL_ERROR enveloped, retryable true", async () => {
+    const res = await SELF.fetch(
+      await sign("/_internal/v1/tenants/%/media-policy", "PUT", crypto.randomUUID(), "{}"),
+    );
     await expectEnvelope(res, 500, "INTERNAL_ERROR", MSG.INTERNAL_ERROR, true);
   });
 
@@ -225,7 +225,7 @@ describe("Slice 304 T2 — grant handler enveloped cells (400 / 409-unified / 50
   it("400 INVALID_GRANT enveloped (field validator, catalogue message)", async () => {
     const uuid = crypto.randomUUID();
     const res = await SELF.fetch(
-      await sign("/_internal/v1/grants/ensure", "POST", uuid, grantBody(uuid, { tenantId: "" })),
+      await sign("/_internal/v1/grants/ensure", "POST", uuid, grantBody(uuid, { ownerUserId: "00000000-0000-4000-8000-000000000001", tenantId: "" })),
     );
     await expectEnvelope(res, 400, "INVALID_GRANT", MSG.INVALID_GRANT, false);
   });
@@ -246,16 +246,16 @@ describe("Slice 304 T2 — grant handler enveloped cells (400 / 409-unified / 50
     const second = await SELF.fetch(
       await sign("/_internal/v1/grants/ensure", "POST", uuid, grantBody(uuid, { mediaFileId: "media-s304-conflict-b" })),
     );
-    await expectEnvelope(second, 409, "IDEMPOTENCY_KEY_MISMATCH", MSG.IDEMPOTENCY_KEY_MISMATCH, false);
+    await expectEnvelope(second, 409, "IDEMPOTENCY_CONFLICT", MSG.IDEMPOTENCY_CONFLICT, false);
   });
 
-  it("503 CONFIG_ERROR enveloped, retryable true (direct fetch, catalog var removed)", async () => {
+  it("500 INTERNAL_ERROR enveloped, retryable true (direct fetch, signing keyring var removed; pure-V2 grant path has no 503 CONFIG_ERROR emitter)", async () => {
     const uuid = crypto.randomUUID();
     const req = await sign("/_internal/v1/grants/ensure", "POST", uuid, grantBody(uuid));
     const envArg = { ...(env as unknown as Record<string, unknown>) } as Record<string, unknown>;
-    delete envArg.OPS_LOG_RETENTION_DAYS;
+    delete envArg.GRANT_URL_SIGNING_KEYRING;
     const res = await worker.fetch(req, envArg as unknown as GatewayEnv, createExecutionContext());
-    await expectEnvelope(res, 503, "CONFIG_ERROR", MSG.CONFIG_ERROR, true);
+    await expectEnvelope(res, 500, "INTERNAL_ERROR", MSG.INTERNAL_ERROR, true);
   });
 });
 
@@ -456,26 +456,21 @@ describe("T8 finalize path — enveloped dispatch cells", () => {
   });
 });
 
-describe("Slice 304 T2 — policy handler enveloped cells (400)", () => {
+describe("pure-V2 media-policy deprecated no-op (authenticated 200)", () => {
   const path = "/_internal/v1/tenants/tenant-s304/media-policy";
 
-  it("400 INVALID_POLICY enveloped (effectivePolicy missing)", async () => {
-    const res = await SELF.fetch(
-      await sign(path, "PUT", crypto.randomUUID(), JSON.stringify({ platformPolicyRevision: 1, tenantPolicyVersion: 1 })),
-    );
-    await expectEnvelope(res, 400, "INVALID_POLICY", MSG.INVALID_POLICY, false);
+  it("authenticated PUT with {} body -> 200 {ok:true,tenantId,deprecated:true}", async () => {
+    const res = await SELF.fetch(await sign(path, "PUT", crypto.randomUUID(), "{}"));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, tenantId: "tenant-s304", deprecated: true });
   });
 
-  it("400 INVALID_POLICY_REVISION enveloped (revision not a safe integer)", async () => {
+  it("authenticated PUT with legacy invalid-revision body still -> 200 deprecated no-op (body ignored)", async () => {
     const res = await SELF.fetch(
-      await sign(
-        path,
-        "PUT",
-        crypto.randomUUID(),
-        JSON.stringify({ effectivePolicy: {}, platformPolicyRevision: "one", tenantPolicyVersion: 1 }),
-      ),
+      await sign(path, "PUT", crypto.randomUUID(), JSON.stringify({ effectivePolicy: {}, platformPolicyRevision: "one", tenantPolicyVersion: 1 })),
     );
-    await expectEnvelope(res, 400, "INVALID_POLICY_REVISION", MSG.INVALID_POLICY_REVISION, false);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, tenantId: "tenant-s304", deprecated: true });
   });
 });
 
@@ -526,9 +521,9 @@ describe("Slice 304 T2 — public-plane byte-identity controls (raw text unchang
     expect(await res.text()).toBe('{"success":false,"error":"INVALID_PROTOCOL"}');
   });
 
-  it("bogus token -> 404 INVALID_GRANT legacy byte-identical", async () => {
+  it("bogus token -> 401 INVALID_GRANT legacy byte-identical (pure V2)", async () => {
     const res = await SELF.fetch("https://media.viapost.net/x/f.txt");
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(401);
     expect(await res.text()).toBe('{"success":false,"error":"INVALID_GRANT"}');
   });
 

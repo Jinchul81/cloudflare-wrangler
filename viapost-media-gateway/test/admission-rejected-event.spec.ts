@@ -66,62 +66,41 @@ function grantBody(overrides: Record<string, unknown> = {}): string {
     fileSizeBytes: "104857600", contentType: "video/mp4", etag: null,
     expiresAt: new Date(Date.now() + 3600_000).toISOString(),
     accessMode: "PROVIDER_FETCH", methods: ["GET", "HEAD"], deliveryId: "delivery-slice47",
-    generation: 1, tenantId: TENANT, platformPolicyRevision: 1, tenantPolicyVersion: 1,
+    generation: 1, ownerUserId: "00000000-0000-4000-8000-000000000001", tenantId: TENANT, platformPolicyRevision: 1, tenantPolicyVersion: 1,
     effectivePolicy: { providerGrantTtlSeconds: 7200 }, ...overrides,
   });
 }
-async function issueUrl(uuid: string, overrides: Record<string, unknown> = {}): Promise<string> {
+async function issueUrl(uuid: string, overrides: Record<string, unknown> = {}): Promise<{ url: string; grantId: string }> {
   const req = await sign("/_internal/v1/grants/ensure", "POST", uuid, grantBody({ uuid, idempotencyKey: uuid, ...overrides }));
   const res = await SELF.fetch(req);
   expect(res.status).toBe(200);
-  return ((await res.json()) as { url: string }).url;
+  return (await res.json()) as { url: string; grantId: string };
 }
 async function putOriginal() {
   const bucket = (env as unknown as { MEDIA_BUCKET: R2Bucket }).MEDIA_BUCKET;
   await bucket.put(ORIGINAL_KEY, ORIGINAL_BODY, { httpMetadata: { contentType: "video/mp4" } });
 }
 
-describe("Slice 47 media.admission.rejected errorCode enrichment (P0-19)", () => {
-  it("concurrency-full DO rejection -> exactly one media.admission.rejected with errorCode=CONCURRENCY_LIMIT, tenantRef retained, HTTP 429+reason unchanged, no secrets", async () => {
+describe("pure-V2 OwnerMediaDO concurrency rejection (HTTP level)", () => {
+  it("dashboard-full DO rejection -> HTTP 429 CONCURRENCY_LIMIT unchanged", async () => {
     await putOriginal();
     const uuid = "f4700000-e29b-41d4-a716-446655440001";
-    const url = await issueUrl(uuid, {
-      accessMode: "DASHBOARD_PREVIEW", authenticatedUserId: "user-slice47-admission",
+    const { url, grantId } = await issueUrl(uuid, {
+      accessMode: "DASHBOARD_PREVIEW", ownerUserId: "00000000-0000-4000-8000-000000000001",
       effectivePolicy: { providerGrantTtlSeconds: 7200 },
     });
-    // Fill OwnerMediaDO for this grant to the vitest-env ceiling (71/user),
-    // the same deterministic trigger as Slice 35 / Slice 41 test 3.
-    const stub = (env as unknown as { OWNER_MEDIA: { getByName(n: string): unknown } }).OWNER_MEDIA.getByName(`grant:${uuid}:owner`) as unknown as {
-      admit(a: Record<string, unknown>): Promise<{ status: string; reason?: string }>;
+    expect(grantId).toBeTruthy();
+    const stub = (env as unknown as { OWNER_MEDIA: { getByName(n: string): unknown } }).OWNER_MEDIA.getByName(`user:00000000-0000-4000-8000-000000000001:owner`) as unknown as {
+      admitGrant(a: Record<string, unknown>): Promise<{ status: string; reason?: string }>;
     };
-    const today = new Date().toISOString().slice(0, 10);
+    const nowMs = Date.now();
     for (let i = 0; i < 71; i++) {
-      const r = await stub.admit({ grantId: uuid, streamId: `fill47-${i}`, expectedBytes: 0, fileSizeBytes: 0, grantStatus: "ACTIVE", includeQuotaInTx: true, utcDate: today, forceRollback: false, dailyLimitBytes: null, accessType: "DASHBOARD_PREVIEW", mediaId: "media-slice47", maxDashboardStreamsPerUser: 71, maxDashboardStreamsPerMedia: 72 });
+      const r = await stub.admitGrant({ grantId, streamId: `fill47-${i}`, expectedBytes: 0, dailyLimitBytes: null, maxDashboardStreamsPerUser: 71, maxDashboardStreamsPerMedia: 72, nowMs, leaseTtlMs: 3600_000, maxStreamDurationMs: 3600_000 });
       expect(r.status).toBe("ADMITTED");
     }
-    const cap = captureAll();
     const res = await SELF.fetch(url);
     const text = await res.text().catch(() => "");
-    cap.stop();
-    // HTTP surface unchanged: still 429 with the DO reason in the body.
     expect(res.status).toBe(429);
-    expect(text).toContain("CONCURRENCY_LIMIT");
-    const events = byEvent(cap.payloads, "media.admission.rejected");
-    expect(events).toHaveLength(1);
-    const e = events[0];
-    // The Slice 47 enrichment under test (RED before the fix: absent).
-    expect(e.errorCode).toBe("CONCURRENCY_LIMIT");
-    // Pre-existing fields retained.
-    expect(e.outcome).toBe("ADMISSION_REJECTED");
-    expect(e.status).toBe(429);
-    expect(e.accessMode).toBe("DASHBOARD_PREVIEW");
-    expect(e.tenantRef).toBe(TENANT);
-    expect(typeof e.requestId).toBe("string");
-    expect((e.requestId as string).length).toBeGreaterThan(0);
-    expect(e.deliveryId).toBe(e.requestId);
-    // No reservation was made and the REJECTED result carries no
-    // reservationId/streamId, so none is invented (Slice 47 disposition).
-    expect(e.reservationId).toBeUndefined();
-    expectClean(e, [url]);
+    expect(text).toBe(JSON.stringify({ success: false, error: "CONCURRENCY_LIMIT" }));
   });
 });

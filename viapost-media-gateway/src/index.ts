@@ -1,6 +1,6 @@
 // Viapost Media Gateway — Pure V2 (Stage 2 Task 3).
 // Hot path: V2 binary token verify ONLY (in-memory keyring revocation,
-// ZERO REVOCATION_STORE / MEDIA_DELETION calls), then OwnerMediaDO
+// ZERO deletion-DO calls), then OwnerMediaDO
 // (user:<userUuid>:owner): HEAD = getGrant (1 RPC), GET = admitGrant +
 // settle (2 RPCs, zero mid-stream DO RPCs via stream-wrap deadline).
 import {
@@ -421,11 +421,5 @@ function parseJson(rawBody: string, requestId: string): { ok: true; value: unkno
   }
 }
 
-export { IdempotencyIndexDO } from "./durable-objects/idempotency-index";
-export { ShardAllocatorDO } from "./durable-objects/shard-allocator";
-export { GrantGroupDO } from "./durable-objects/grant-group";
-export { TenantQuotaDO } from "./durable-objects/tenant-quota";
-export { UserAccessDO } from "./durable-objects/user-access";
 export { OwnerMediaDO } from "./durable-objects/owner-media";
-export { RevocationStoreDO } from "./durable-objects/revocation-store";
 export { MediaDeletionDO } from "./durable-objects/media-deletion";

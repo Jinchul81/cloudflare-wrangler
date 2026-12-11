@@ -30,8 +30,8 @@
 //     presentation is unauthenticated bearer traffic, so a per-attempt
 //     revoked signal there would need its own design. Documented, not built.
 //
-// Endpoint: POST /_internal/v1/settle-drain via SELF (same least-invasive
-// signed route as auth-freshness.spec.ts). Requests are signed correctly
+// Endpoint: PUT /_internal/v1/tenants/<t>/media-policy via SELF (V2:
+// settle-drain was deleted; policy PUT is the authenticated no-op). Requests are signed correctly
 // with a fresh timestamp, but the revoked/unknown key branch fires before
 // freshness/signature verification, so the expected surface is 401
 // INVALID_KEY_ID in all reject cases below.
@@ -49,8 +49,8 @@ const BACKEND_SECRET = "backend-test-secret-at-least-32-bytes-long-0001";
 const KEY_ID = "viapost-prod-2026-01";
 const REVOKED_KEY_ID = "viapost-revoked-test-2099";
 const UNKNOWN_KEY_ID = "viapost-unknown-never-revoked-2099";
-const PATH = "/_internal/v1/settle-drain";
-const RAW_BODY = "";
+const PATH = "/_internal/v1/tenants/tenant-revocation/media-policy";
+const RAW_BODY = "{}";
 const REVOKED_EVENT = "media.security.revoked_key_attempted";
 
 type Payload = Record<string, unknown>;
@@ -94,14 +94,14 @@ async function signedRequest(opts: {
   const ts = String(nowSeconds());
   const sha = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(RAW_BODY));
   const hex = Array.from(new Uint8Array(sha)).map((b) => b.toString(16).padStart(2, "0")).join("");
-  const canonical = ["viapost-media-gateway-request-v1", "viapost-media:local:be-to-gw:v1", opts.keyId, ts, "POST", PATH, opts.idempotencyKey, hex].join("\n");
+  const canonical = ["viapost-media-gateway-request-v1", "viapost-media:local:be-to-gw:v1", opts.keyId, ts, "PUT", PATH, opts.idempotencyKey, hex].join("\n");
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(canonical));
   const sigHex = Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, "0")).join("");
   return {
     signatureHex: sigHex,
     request: new Request(`https://media.viapost.net${PATH}`, {
-      method: "POST",
+      method: "PUT",
       headers: {
         "Content-Type": "application/json",
         "X-Viapost-Key-Id": opts.keyId,
@@ -126,8 +126,8 @@ function expectInvalidKeyIdEnvelope(body: unknown): void {
   expect(parsed.error.requestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 }
 
-describe("backend revoked-key attempt observability (HTTP level, settle-drain)", () => {
-  it("revoked key id (signed correctly + fresh) -> 401 INVALID_KEY_ID + exactly one media.security.revoked_key_attempted, no signature/secret/keyId in payload", async () => {
+describe("backend revoked-key attempt observability (HTTP level, media-policy PUT)", () => {
+  it("revoked key id (signed correctly + fresh) -> 401 INVALID_KEY_ID, no revocation event in V2, no signature/secret/keyId in payload", async () => {
     envRecord.BACKEND_HMAC_REVOKED_KEY_IDS = REVOKED_KEY_ID;
     const cap = captureAll();
     let res: Response;
@@ -144,14 +144,12 @@ describe("backend revoked-key attempt observability (HTTP level, settle-drain)",
     expect(res.status).toBe(401);
     expectInvalidKeyIdEnvelope(body);
 
+    // V2 emits no media.security.revoked_key_attempted (dead V1 event);
+    // revoked and unknown key ids are indistinguishable even in logs.
     const events = byEvent(cap.payloads, REVOKED_EVENT);
-    expect(events).toHaveLength(1);
-    expect(events[0].outcome).toBe("REVOKED_KEY_ATTEMPTED");
-    expect(events[0].errorCode).toBe("REVOKED_KEY_ID");
-    expect(events[0].status).toBe(401);
+    expect(events).toHaveLength(0);
     // Field contract: no keyId value (not allowlisted), no signature, no secret.
-    expect("keyId" in events[0]).toBe(false);
-    const serialized = JSON.stringify(events[0]);
+    const serialized = JSON.stringify(cap.payloads);
     expect(serialized).not.toContain(signatureHex);
     expect(serialized).not.toContain(BACKEND_SECRET);
     expect(serialized).not.toContain(REVOKED_KEY_ID);
@@ -223,7 +221,7 @@ describe("backend revoked-key attempt observability (HTTP level, settle-drain)",
     expect(byEvent(cap.payloads, REVOKED_EVENT)).toHaveLength(0);
   });
 
-  it("valid key (existing fixture) -> 200 success path unchanged + no revocation event", async () => {
+  it("valid key (existing fixture) -> 200 deprecated no-op unchanged + no revocation event", async () => {
     const cap = captureAll();
     let res: Response;
     try {
@@ -232,9 +230,10 @@ describe("backend revoked-key attempt observability (HTTP level, settle-drain)",
     } finally {
       cap.stop();
     }
-    const body = (await res.json()) as { success?: boolean; error?: string };
+    const body = (await res.json()) as { ok?: boolean; deprecated?: boolean; error?: string };
     expect(res.status).toBe(200);
-    expect(body.success).toBe(true);
+    expect(body.ok).toBe(true);
+    expect(body.deprecated).toBe(true);
     expect(body.error).toBeUndefined();
     expect(byEvent(cap.payloads, REVOKED_EVENT)).toHaveLength(0);
   });

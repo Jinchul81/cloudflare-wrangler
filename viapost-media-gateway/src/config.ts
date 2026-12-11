@@ -1,24 +1,8 @@
 // Runtime configuration (validated). Secrets (keyrings) live in crypto/keyring.ts.
 // Contract §4 hostname/audience + infrastructure prompt §17 shard/group config.
 
-export const SHARD_COUNT_BY_VERSION: Record<number, number> = {
-  1: 1,
-  2: 32,
-  3: 64,
-  4: 256,
-  5: 1024,
-};
-
 export const DEFAULT_ACTIVE_DELIVERY_VERSION = 2;
-// Retained versions are the EXPLICIT list of delivery versions whose
-// Grants / settlement intents may still be live. The dispatcher sweeps
-// Active + every Retained version, never a numeric lookback window.
-// A version may be removed from this list ONLY after an operator has
-// verified (a) all its Grants have expired AND (b) its pending
-// settlement intents are empty — see versionsForDispatcher().
-export const RETAINED_DELIVERY_VERSIONS = [1, 2] as const;
 export const DEFAULT_MAX_GRANTS_PER_GROUP = 64;
-export const IDEMPOTENCY_INDEX_SHARDS = 32;
 
 export interface GatewayEnv extends Record<string, unknown> {
   // Locally derived signing audience environment (local|staging|production); missing/unknown fails closed in authenticate().
@@ -45,12 +29,6 @@ export interface GatewayEnv extends Record<string, unknown> {
   // B8: opt-in V2 binary grant-token issuance. Unset/"v1" = existing V1
   // issuance untouched; "v2" signs 68-byte binary U-02 tokens instead.
   GRANT_TOKEN_FORMAT?: "v1" | "v2";
-
-  // Grant lookup (keyring, same rotation model as the other two)
-  GRANT_LOOKUP_KEYRING?: string;
-  GRANT_LOOKUP_KEY_ID?: string;
-  GRANT_LOOKUP_KEY?: string;
-  GRANT_LOOKUP_REVOKED_KEY_IDS?: string;
 
   // Public media hostname / audience (contract §4). Legacy PUBLIC_MEDIA_BASE_URL kept for migration.
   MEDIA_PUBLIC_HOSTNAME?: string;
@@ -83,13 +61,7 @@ export interface GatewayEnv extends Record<string, unknown> {
   REVOCATION_GRACE_MS?: string;
 
   // DO namespaces (typed via wrangler types)
-  IDEMPOTENCY_INDEX: DurableObjectNamespace;
-  SHARD_ALLOCATOR: DurableObjectNamespace;
-  GRANT_GROUP: DurableObjectNamespace;
-  TENANT_QUOTA: DurableObjectNamespace;
-  USER_ACCESS: DurableObjectNamespace;
   OWNER_MEDIA: DurableObjectNamespace;
-  REVOCATION_STORE: DurableObjectNamespace;
   MEDIA_DELETION: DurableObjectNamespace;
 
   MEDIA_READER: {
@@ -135,43 +107,6 @@ export function isLoopbackHost(hostname: string): boolean {
   const lower = hostname.toLowerCase();
   const bare = lower.startsWith("[") && lower.endsWith("]") ? lower.slice(1, -1) : lower;
   return LOOPBACK_DEV_HOSTNAMES.has(bare);
-}
-
-export function activeDeliveryVersion(env: GatewayEnv): number {
-  const v = Number(env.ACTIVE_DELIVERY_VERSION ?? DEFAULT_ACTIVE_DELIVERY_VERSION);
-  return SHARD_COUNT_BY_VERSION[v] ? v : DEFAULT_ACTIVE_DELIVERY_VERSION;
-}
-
-/**
- * Dispatcher version sweep (P0-B, retained versions): version rotation is
- * not atomic cleanup — a v2 Grant that was issued and renewed by a
- * client can still stream after v3 becomes active. A settlement intent
- * written by v2 (or a Tenant reservation in progress) must be settled
- * even after the active version changes. The dispatcher therefore walks:
- * Active version + every version in RETAINED_DELIVERY_VERSIONS (an
- * explicit list, NOT a numeric lookback window). A version may be
- * removed from RETAINED_DELIVERY_VERSIONS only after an operator has
- * verified (a) all its Grants have expired AND (b) its pending
- * settlement intents are empty. The sweep never deletes a Grant or a
- * Tenant reservation.
- *
- * Safety note on lookback windows: with versions up to v5 (shards
- * 1/32/64/256/1024), a lookback of N only guarantees versions in
- * [active-N, active]. If the active version advances beyond the
- * lookback (e.g. v5 active with lookback 3 → v2..v5, dropping v1), a
- * v1 Grant/intent would be silently missed. The explicit
- * RETAINED_DELIVERY_VERSIONS list avoids this: retention is a declared
- * operational decision, not an arithmetic accident of the active
- * version number.
- */
-export function versionsForDispatcher(env: GatewayEnv): number[] {
-  const active = activeDeliveryVersion(env);
-  const set = new Set<number>([active, ...RETAINED_DELIVERY_VERSIONS]);
-  // Only versions with a known shard count are sweepable.
-  for (const v of [...set]) {
-    if (!SHARD_COUNT_BY_VERSION[v]) set.delete(v);
-  }
-  return [...set].sort((a, b) => b - a);
 }
 
 export function readPositiveInt(value: string | undefined, fallback: number): number {

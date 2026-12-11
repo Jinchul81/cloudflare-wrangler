@@ -13,21 +13,11 @@ import { DurableObject } from "cloudflare:workers";
 import type {
   BeginDeletionResult,
   DeletionFenceState,
-  GrantRoutingRef,
   LatchDrainedResult,
   MarkFanoutCompleteResult,
   MediaDeletionFenceStatus,
-  RegisterGrantResult,
   FinalizeDeletionResult,
 } from "../types";
-
-export interface RegisterGrantInput {
-  grantFingerprint: string;
-  grantUuid: string;
-  deliveryVersion: number;
-  shardId: number;
-  groupId: number;
-}
 
 export interface BeginDeletionInput {
   deletionId: string;
@@ -64,14 +54,6 @@ interface FenceRow {
   finalized_at: number | null;
 }
 
-interface RegistrationRow {
-  grant_fingerprint: string;
-  grant_uuid: string;
-  delivery_version: number;
-  shard_id: number;
-  group_id: number;
-}
-
 export class MediaDeletionDO extends DurableObject<never> {
   private schemaReady = false;
   constructor(ctx: DurableObjectState<never>, env: never) {
@@ -93,16 +75,6 @@ export class MediaDeletionDO extends DurableObject<never> {
           drained_at INTEGER,
           finalized_at INTEGER
         );
-        CREATE TABLE IF NOT EXISTS grant_registrations (
-          grant_fingerprint TEXT PRIMARY KEY,
-          grant_uuid TEXT NOT NULL,
-          delivery_version INTEGER NOT NULL,
-          shard_id INTEGER NOT NULL,
-          group_id INTEGER NOT NULL,
-          registered_at INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_registrations_routing
-          ON grant_registrations (delivery_version, shard_id, group_id);
         CREATE TABLE IF NOT EXISTS media_deletion_owners (
           owner_user_id TEXT PRIMARY KEY,
           registered_at_ms INTEGER NOT NULL
@@ -156,32 +128,6 @@ export class MediaDeletionDO extends DurableObject<never> {
         .exec("SELECT owner_user_id FROM media_deletion_owners ORDER BY registered_at_ms ASC, rowid ASC")
         .toArray() as { owner_user_id: string }[];
       return rows.map((r) => r.owner_user_id);
-    });
-  }
-
-  /**
-   * Registration-before-creation index entry (media -> group routing).
-   * Fence row present => FENCED (a grant can neither slip in unregistered-
-   * and-unfenced nor register after fencing). Identical re-register
-   * (INSERT OR IGNORE by fingerprint) => EXISTS.
-   */
-  async registerGrant(input: RegisterGrantInput): Promise<RegisterGrantResult> {
-    return this.ctx.storage.transactionSync(() => {
-      if (this.fenceRow()) return { status: "FENCED" as const };
-      const existing = this.ctx.storage.sql
-        .exec("SELECT grant_fingerprint FROM grant_registrations WHERE grant_fingerprint = ?", input.grantFingerprint)
-        .toArray();
-      if (existing.length > 0) return { status: "EXISTS" as const };
-      this.ctx.storage.sql.exec(
-        "INSERT INTO grant_registrations (grant_fingerprint, grant_uuid, delivery_version, shard_id, group_id, registered_at) VALUES (?, ?, ?, ?, ?, ?)",
-        input.grantFingerprint,
-        input.grantUuid,
-        input.deliveryVersion,
-        input.shardId,
-        input.groupId,
-        Date.now(),
-      );
-      return { status: "REGISTERED" as const };
     });
   }
 
@@ -250,24 +196,6 @@ export class MediaDeletionDO extends DurableObject<never> {
         state: row.state,
         fanoutComplete: row.fanout_complete === 1,
       };
-    });
-  }
-
-  /** All grant registrations (with fingerprint), in registration order. */
-  async listGrantRegistrations(): Promise<GrantRoutingRef[]> {
-    return this.ctx.storage.transactionSync(() => {
-      const rows = this.ctx.storage.sql
-        .exec(
-          "SELECT grant_fingerprint, grant_uuid, delivery_version, shard_id, group_id FROM grant_registrations ORDER BY registered_at ASC, rowid ASC",
-        )
-        .toArray() as unknown as RegistrationRow[];
-      return rows.map((r) => ({
-        grantFingerprint: r.grant_fingerprint,
-        grantUuid: r.grant_uuid,
-        deliveryVersion: r.delivery_version,
-        shardId: r.shard_id,
-        groupId: r.group_id,
-      }));
     });
   }
 

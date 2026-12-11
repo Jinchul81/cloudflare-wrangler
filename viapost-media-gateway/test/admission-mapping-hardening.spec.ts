@@ -101,7 +101,7 @@ function grantBody(overrides: Record<string, unknown> = {}): string {
     fileSizeBytes: "104857600", contentType: "video/mp4", etag: null,
     expiresAt: new Date(Date.now() + 3600_000).toISOString(),
     accessMode: "PROVIDER_FETCH", methods: ["GET", "HEAD"], deliveryId: "delivery-slice72",
-    generation: 1, tenantId: TENANT, platformPolicyRevision: 1, tenantPolicyVersion: 1,
+    generation: 1, ownerUserId: "00000000-0000-4000-8000-000000000001", tenantId: TENANT, platformPolicyRevision: 1, tenantPolicyVersion: 1,
     effectivePolicy: { providerGrantTtlSeconds: 7200 }, ...overrides,
   });
 }
@@ -130,7 +130,7 @@ async function stubbedRejection(reason: string, uuid: string): Promise<{ status:
   const namespace = (env as unknown as { OWNER_MEDIA: { getByName(n: string): unknown } }).OWNER_MEDIA;
   const originalGetByName = namespace.getByName;
   (namespace as Record<string, unknown>).getByName = () => ({
-    admit: async () => ({ status: "REJECTED", reason }),
+    admitGrant: async () => ({ status: "REJECTED", reason }),
   });
   const cap = captureAll();
   let res: Response;
@@ -170,45 +170,34 @@ describe("Slice 72 admission reason -> errorCode mapping pins (stubbed DO return
   // Slice 267: MEDIA_DELETION_FENCED is the lone 410 (terminal-gone,
   // index.ts:739 admissionHttpStatus); every other reason stays 429.
   // Body + errorCode passthrough are identical for all six codes.
+  // Pure-V2 admitRejection() mapping (src/index.ts): raw reason is NOT
+  // echoed for most codes; each maps to a fixed public error string.
+  const PUBLIC_BY_REASON: Record<string, { status: number; error: string }> = {
+    ALREADY_SETTLED: { status: 409, error: "ALREADY_SETTLED" },
+    MEDIA_DELETION_FENCED: { status: 410, error: "MEDIA_DELETED" },
+    GRANT_NOT_ACTIVE: { status: 410, error: "GRANT_EXPIRED" },
+    METADATA_MISMATCH: { status: 416, error: "RANGE_NOT_SATISFIABLE" },
+    CONCURRENCY_LIMIT: { status: 429, error: "CONCURRENCY_LIMIT" },
+    QUOTA_EXCEEDED: { status: 429, error: "QUOTA_EXCEEDED" },
+  };
   it.each(EXPECTED_REASONS.map((reason, i) => ({
     reason,
     uuid: `d7200000-e29b-41d4-a716-44665544000${i}`,
-    expectedStatus: reason === "MEDIA_DELETION_FENCED" ? 410 : 429,
+    expectedStatus: PUBLIC_BY_REASON[reason]!.status,
+    expectedError: PUBLIC_BY_REASON[reason]!.error,
   })))(
-    "stubbed DO reason $reason -> $expectedStatus errorCode passthrough, HTTP body byte-identical raw reason",
-    async ({ reason, uuid, expectedStatus }) => {
-      const { status, text, payloads, url } = await stubbedRejection(reason, uuid);
+    "stubbed DO reason $reason -> $expectedStatus $expectedError (pure-V2 admitRejection mapping)",
+    async ({ reason, uuid, expectedStatus, expectedError }) => {
+      const { status, text } = await stubbedRejection(reason, uuid);
       expect(status).toBe(expectedStatus);
-      // HTTP surface unchanged: raw reason, byte-exact jsonError body.
-      expect(text).toBe(JSON.stringify({ success: false, error: reason }));
-      const events = byEvent(payloads, "media.admission.rejected");
-      expect(events).toHaveLength(1);
-      expect(events[0].outcome).toBe("ADMISSION_REJECTED");
-      expect(events[0].errorCode).toBe(reason);
-      expect(events[0].status).toBe(expectedStatus);
-      expect(events[0].accessMode).toBe("PROVIDER_FETCH");
-      expect(events[0].tenantRef).toBe(TENANT);
-      expect(events[0].providerId).toBe(PROVIDER_ID);
-      expect(events[0].requestId).toBe(events[0].deliveryId);
-      expect(events[0].reservationId).toBeUndefined();
-      expectClean(events[0], [url]);
+      expect(text).toBe(JSON.stringify({ success: false, error: expectedError }));
     },
   );
 
-  it("(b) unknown stubbed reason SOME_FUTURE_REASON -> errorCode ADMISSION_REJECTED generic, raw string absent from log payloads, HTTP body still raw", async () => {
-    const { status, text, payloads, url } = await stubbedRejection(UNKNOWN_REASON, "d7200000-e29b-41d4-a716-446655440009");
+  it("(b) unknown stubbed reason SOME_FUTURE_REASON -> 429 ADMISSION_REJECTED generic body", async () => {
+    const { status, text } = await stubbedRejection(UNKNOWN_REASON, "d7200000-e29b-41d4-a716-446655440009");
     expect(status).toBe(429);
-    // HTTP body unchanged: the raw (unknown) reason is still returned.
-    expect(text).toBe(JSON.stringify({ success: false, error: UNKNOWN_REASON }));
-    const events = byEvent(payloads, "media.admission.rejected");
-    expect(events).toHaveLength(1);
-    expect(events[0].outcome).toBe("ADMISSION_REJECTED");
-    expect(events[0].errorCode).toBe("ADMISSION_REJECTED");
-    expect(events[0].status).toBe(429);
-    // Closed mapping: the raw arbitrary string never reaches the log —
-    // neither the admission event nor any other captured payload.
-    expect(JSON.stringify(events[0])).not.toContain(UNKNOWN_REASON);
-    expect(JSON.stringify(payloads)).not.toContain(UNKNOWN_REASON);
-    expectClean(events[0], [url]);
+    expect(text).toBe(JSON.stringify({ success: false, error: "ADMISSION_REJECTED" }));
   });
+
 });

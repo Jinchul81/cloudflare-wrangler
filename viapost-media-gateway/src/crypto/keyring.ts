@@ -5,13 +5,11 @@
 // revoked key ids, comma-separated:
 //   BACKEND_HMAC_REVOKED_KEY_IDS       (string ids, X-Viapost-Key-Id)
 //   GRANT_URL_SIGNING_REVOKED_KEY_IDS  (numeric ids 1..65535)
-//   GRANT_LOOKUP_REVOKED_KEY_IDS       (string ids)
 // Revoked ids are excluded here, at the keyring layer, so downstream
 // fail-closed paths are reused unchanged (UNKNOWN_SIGNING_KEY on grant
-// verify, lookup miss / not-configured, backend secret-not-found ->
-// INVALID_KEY_ID). A revoked key can therefore never be selected for
-// signing either: grant issuance picks signingKeyring(env)[0] and lookup
-// writes pick lookupActive(env) (first entry), both post-filter.
+// verify, backend secret-not-found -> INVALID_KEY_ID). A revoked key can
+// therefore never be selected for signing either: grant issuance picks
+// signingKeyring(env)[0], post-filter.
 
 export interface KeyringEntry {
   id: string;
@@ -91,14 +89,12 @@ export function backendKeyring(env: {
  * `authenticate()` (index.ts), which logs no keyId value.
  *
  * Scope: Backend direction only — it is the emergency-revocation cause
- * for internal signed endpoints (Slice 35 GAP row). The grant-token
- * directions (GRANT_URL_SIGNING_REVOKED_KEY_IDS /
- * GRANT_LOOKUP_REVOKED_KEY_IDS) are intentionally out of scope: their
- * 401 causes at the verify surface are multiple and indistinguishable
- * (UNKNOWN_SIGNING_KEY vs signature vs expiry), and grant presentation is
- * unauthenticated bearer traffic, so a trustworthy revocation-attempt
- * signal there needs its own design. That GAP remains open (documented
- * in the Slice 43 report).
+ * for internal signed endpoints (Slice 35 GAP row). The signing-key
+ * direction is intentionally out of scope: its 401 causes at the verify
+ * surface are multiple and indistinguishable (UNKNOWN_SIGNING_KEY vs
+ * signature vs expiry), and grant presentation is unauthenticated bearer
+ * traffic, so a trustworthy revocation-attempt signal there needs its own
+ * design. That GAP remains open (documented in the Slice 43 report).
  */
 export function isBackendKeyRevoked(
   env: { BACKEND_HMAC_REVOKED_KEY_IDS?: string },
@@ -158,66 +154,4 @@ export function signingKeyring(env: {
  *  (renewal of already-issued grants never needs this). */
 export function pickFreshSigningKey(env: Parameters<typeof signingKeyring>[0]): SigningKey | undefined {
   return signingKeyring(env).find((k) => !k.verifyOnly);
-}
-
-/**
- * Grant lookup keyring — all three keyrings follow the same rotation model:
- * every secret is `JSON {"<keyId>": "<secret>"}` keyring OR a single secret
- * value; rotation adds the new key, keeps old keys until the grants they
- * produced expire, then removes them.
- *
- * Lookup rotation read/write contract (contract §5):
- *   - WRITE (new fingerprint): exactly ONE active secret, `lookupActive()`
- *     (first entry). Never generate duplicate indexes under multiple keys.
- *   - READ (find existing fingerprint): try every retained secret,
- *     `lookupKeys()`. Existing grants are never re-created or re-indexed.
- *   - Key removal: only when fingerprints produced by that key no longer
- *     need to be resolved.
- */
-export function lookupKeys(env: {
-  GRANT_LOOKUP_KEYRING?: string;
-  GRANT_LOOKUP_KEY_ID?: string;
-  GRANT_LOOKUP_KEY?: string;
-  GRANT_LOOKUP_REVOKED_KEY_IDS?: string;
-}): { id: string; secret: string }[] {
-  const raw = env.GRANT_LOOKUP_KEYRING ?? env.GRANT_LOOKUP_KEY;
-  if (!raw) throw new Error("GRANT_LOOKUP_KEYRING / GRANT_LOOKUP_KEY is not configured");
-  const map = parseKeyring(raw, env.GRANT_LOOKUP_KEY_ID ?? "1");
-  for (const id of parseRevokedKeyIds(env.GRANT_LOOKUP_REVOKED_KEY_IDS)) map.delete(id);
-  if (map.size === 0) throw new Error("GRANT_LOOKUP_KEYRING / GRANT_LOOKUP_KEY is not configured");
-  return [...map.entries()].map(([id, secret]) => ({ id, secret }));
-}
-
-/** Active write secret — exactly one, used for new fingerprint generation. */
-export function lookupActive(env: {
-  GRANT_LOOKUP_KEYRING?: string;
-  GRANT_LOOKUP_KEY_ID?: string;
-  GRANT_LOOKUP_KEY?: string;
-  GRANT_LOOKUP_REVOKED_KEY_IDS?: string;
-}): { id: string; secret: string } {
-  return lookupKeys(env)[0];
-}
-
-/** @deprecated Use `lookupActive`; kept for backward compatibility. */
-export function lookupKey(env: {
-  GRANT_LOOKUP_KEYRING?: string;
-  GRANT_LOOKUP_KEY_ID?: string;
-  GRANT_LOOKUP_KEY?: string;
-  GRANT_LOOKUP_REVOKED_KEY_IDS?: string;
-}): string {
-  return lookupActive(env).secret;
-}
-
-/** Try each lookup key until the grant fingerprint matches (rotation window). */
-export async function findFingerprint(
-  env: { GRANT_LOOKUP_KEYRING?: string; GRANT_LOOKUP_KEY_ID?: string; GRANT_LOOKUP_KEY?: string; GRANT_LOOKUP_REVOKED_KEY_IDS?: string },
-  uuid: string,
-  grantFingerprint: string,
-): Promise<boolean> {
-  const { grantLookupFingerprint } = await import("./fingerprint");
-  const keys = lookupKeys(env);
-  for (const { secret } of keys) {
-    if ((await grantLookupFingerprint(secret, uuid)) === grantFingerprint) return true;
-  }
-  return false;
 }

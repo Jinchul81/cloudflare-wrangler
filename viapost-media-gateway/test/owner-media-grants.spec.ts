@@ -12,8 +12,6 @@ type Stub = {
   revokeMediaGrants(mediaId: string, reason: string, nowMs?: number): Promise<any>;
   snapshot(): Promise<any>;
   settle(streamId: string, n: number, nowMs?: number): Promise<any>;
-  registerGrantRoute(r: any): Promise<void>;
-  lookupGrantRoute(id: string): Promise<any>;
 };
 function stub(name = "user:grants1:owner"): Stub {
   return (env as any).OWNER_MEDIA.getByName(name) as Stub;
@@ -59,7 +57,8 @@ describe("OwnerMediaDO grants", () => {
     expect(renewed.status).toBe("RENEWED");
     expect(renewed.grant.expiresAtMs).toBe(NOW + 55_000 + 60_000);
     expect(renewed.grant.renewedCount).toBe(1);
-    expect(renewed.grant.signedUrl).toBe("https://x/new");
+    // In-place renewal preserves original signedUrl byte-for-byte (grantId match).
+    expect(renewed.grant.signedUrl).toBe("https://x/signed1");
   });
 
   it("getGrant returns grant + fence status without consuming quota", async () => {
@@ -197,11 +196,6 @@ describe("OwnerMediaDO grants", () => {
     expect((await s.snapshot()).settledMarkers).toBe(0);
   });
 
-  it("legacy grant routes still work in Task 2 (Task 3 removes)", async () => {
-    const s = stub("user:grants-legacy:owner");
-    await s.registerGrantRoute({ grantId: "lg1", deliveryVersion: 2, shardId: 1, groupId: 2, issuanceKid: 7, accessType: 0 });
-    expect((await s.lookupGrantRoute("lg1"))?.grantId).toBe("lg1");
-  });
 });
 
 describe("MediaDeletionDO owners", () => {

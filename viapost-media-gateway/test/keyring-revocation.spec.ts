@@ -12,13 +12,7 @@
 // verify), lookup miss / not-configured, backend secret-not-found
 // (index.ts authenticate -> INVALID_KEY_ID). No new error surfaces.
 import { describe, it, expect } from "vitest";
-import {
-  backendKeyring,
-  signingKeyring,
-  lookupKeys,
-  lookupActive,
-} from "../src/crypto/keyring";
-import { signToken, verifyToken } from "../src/crypto/grant-token";
+import { backendKeyring, signingKeyring } from "../src/crypto/keyring";
 import { signTokenV2, verifyTokenV2, V2_ACCESS_DASHBOARD_PREVIEW, type V2TokenPayload } from "../src/crypto/grant-token-v2";
 import { verifyBackendSignature } from "../src/crypto/backend-hmac";
 import { hmacHex, sha256Hex, bytesToHex, hexToBytes } from "../src/crypto/hash";
@@ -95,54 +89,6 @@ describe("P0-06-R03 emergency revocation at the keyring layer", () => {
     expect(single).toEqual([]);
   });
 
-  it("lookupKeys excludes revoked ids; lookupActive is the first non-revoked key; all-revoked fails closed", () => {
-    const env = {
-      GRANT_LOOKUP_KEYRING: JSON.stringify({ 1: LOOKUP_SECRET_1, 2: LOOKUP_SECRET_2 }),
-      GRANT_LOOKUP_REVOKED_KEY_IDS: "1",
-    };
-    expect(lookupKeys(env)).toEqual([{ id: "2", secret: LOOKUP_SECRET_2 }]);
-    expect(lookupActive(env)).toEqual({ id: "2", secret: LOOKUP_SECRET_2 });
-    expect(() =>
-      lookupKeys({
-        GRANT_LOOKUP_KEYRING: JSON.stringify({ 1: LOOKUP_SECRET_1 }),
-        GRANT_LOOKUP_REVOKED_KEY_IDS: "1",
-      }),
-    ).toThrow();
-  });
-
-  it("normal rotation (old key retained, not revoked) still verifies old V1 tokens", async () => {
-    const token = await signToken(SIGNING_SECRET_OLD, 1, ROUTING, AUDIENCE, FILENAME);
-    const retained = signingKeyring({
-      GRANT_URL_SIGNING_KEYRING: JSON.stringify({ 1: SIGNING_SECRET_OLD, 2: SIGNING_SECRET_NEW }),
-    });
-    const res = await verifyToken(token, retained, AUDIENCE, FILENAME);
-    expect(res.ok).toBe(true);
-    if (res.ok) expect(res.routing).toEqual(ROUTING);
-  });
-
-  it("emergency revocation rejects all V1 tokens of the revoked key; re-issuance preserves uuid under the active key", async () => {
-    const oldToken = await signToken(SIGNING_SECRET_OLD, 1, ROUTING, AUDIENCE, FILENAME);
-    const revokedRing = signingKeyring({
-      GRANT_URL_SIGNING_KEYRING: JSON.stringify({ 1: SIGNING_SECRET_OLD, 2: SIGNING_SECRET_NEW }),
-      GRANT_URL_SIGNING_REVOKED_KEY_IDS: "1",
-    });
-    // Existing fail-closed surface: unknown key (grant-token.ts:92-93).
-    expect(await verifyToken(oldToken, revokedRing, AUDIENCE, FILENAME)).toEqual({
-      ok: false,
-      reason: "UNKNOWN_SIGNING_KEY",
-    });
-
-    // Re-issuance: same routing payload (delivery identity incl. uuid),
-    // minted under the active key (grant-service selects keys[0]).
-    const active = revokedRing[0]!;
-    expect(active.id).toBe(2);
-    const reissued = await signToken(active.secret, active.id, ROUTING, AUDIENCE, FILENAME);
-    const res = await verifyToken(reissued, revokedRing, AUDIENCE, FILENAME);
-    expect(res.ok).toBe(true);
-    // Grant identity never changes when keys rotate/revoke.
-    if (res.ok) expect(res.routing.uuid).toBe(UUID);
-  });
-
   it("V2: revoked key fails UNKNOWN_SIGNING_KEY; re-issuance under active key preserves grantId", async () => {
     const payload: V2TokenPayload = {
       userUuid: UUID,
@@ -181,16 +127,10 @@ describe("P0-06-R02 direction separation negatives (logical part)", () => {
     const signing = signingKeyring({
       GRANT_URL_SIGNING_KEYRING: JSON.stringify({ 1: SIGNING_SECRET_OLD }),
     });
-    const lookup = lookupKeys({
-      GRANT_LOOKUP_KEYRING: JSON.stringify({ 1: LOOKUP_SECRET_1 }),
-    });
     expect([...backend.values()]).toEqual([BACKEND_SECRET_1]);
     expect(signing.map((k) => k.secret)).toEqual([SIGNING_SECRET_OLD]);
-    expect(lookup.map((k) => k.secret)).toEqual([LOOKUP_SECRET_1]);
     expect([...backend.values()]).not.toContain(SIGNING_SECRET_OLD);
     expect(signing.map((k) => k.secret)).not.toContain(BACKEND_SECRET_1);
-    expect(lookup.map((k) => k.secret)).not.toContain(BACKEND_SECRET_1);
-    expect(lookup.map((k) => k.secret)).not.toContain(SIGNING_SECRET_OLD);
   });
 
   it("cross-direction forgery fails even when the same secret bytes are configured in both rings", async () => {
@@ -209,18 +149,20 @@ describe("P0-06-R02 direction separation negatives (logical part)", () => {
       await verifyBackendSignature({ secret: SHARED_SECRET, audience: "viapost-media:local:be-to-gw:v1", ...backendRest, rawBodyBytes: new TextEncoder().encode(backendRawBody), signature: backendSig }),
     ).toBe(true);
 
-    const grantToken = await signToken(SHARED_SECRET, 7, ROUTING, AUDIENCE, FILENAME);
+    const payload: V2TokenPayload = { userUuid: UUID, grantId: "660e8400-e29b-41d4-a716-446655440001", filename: FILENAME, keyId: 7, accessType: V2_ACCESS_DASHBOARD_PREVIEW };
+    const grantToken = await signTokenV2(SHARED_SECRET, 7, payload, AUDIENCE);
+    void ROUTING;
     const signingRing = signingKeyring({
       GRANT_URL_SIGNING_KEYRING: JSON.stringify({ 7: SHARED_SECRET }),
     });
-    expect((await verifyToken(grantToken, signingRing, AUDIENCE, FILENAME)).ok).toBe(true);
+    expect((await verifyTokenV2(grantToken, signingRing, AUDIENCE, FILENAME)).ok).toBe(true);
 
     const decoded = base64UrlDecode(grantToken);
 
     // Backend-direction MAC transplanted into a grant token -> must not validate.
     const forged = new Uint8Array(decoded);
     forged.set(hexToBytes(backendSig), forged.length - 32);
-    const forgedRes = await verifyToken(base64UrlEncode(forged), signingRing, AUDIENCE, FILENAME);
+    const forgedRes = await verifyTokenV2(base64UrlEncode(forged), signingRing, AUDIENCE, FILENAME);
     expect(forgedRes.ok).toBe(false);
 
     // Grant-token MAC presented as a backend signature -> must not validate.

@@ -1,49 +1,40 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-
   "name": "viapost-media-reader",
-
   "main": "src/index.ts",
-
   "compatibility_date": "2026-12-06",
-
   "workers_dev": false,
   "preview_urls": false,
-
   "vars": {
     "WORKERS_CACHE_MAX_OBJECT_SIZE_MB": "512",
     "READER_CACHE_TTL_SECONDS": "604800"
   },
-
   "cache": {
     "enabled": true,
     "cross_version_cache": true
   },
-
   "r2_buckets": [
     {
       "binding": "MEDIA_BUCKET",
       "bucket_name": "viapost-media"
     }
   ],
-
   "observability": {
     "enabled": true,
     "logs": {
       "enabled": true,
-      "head_sampling_rate": 1,
+      "head_sampling_rate": 0.2,
       "invocation_logs": false
     },
     "traces": {
       "enabled": true,
-      "head_sampling_rate": 1,
+      "head_sampling_rate": 0.05,
       "persist": true
     },
     "issues": {
       "enabled": true
     }
   },
-
   "env": {
     "staging": {
       "vars": {
@@ -55,7 +46,23 @@
           "binding": "MEDIA_BUCKET",
           "bucket_name": "viapost-media-dev"
         }
-      ]
+      ],
+      "observability": {
+        "enabled": true,
+        "logs": {
+          "enabled": true,
+          "head_sampling_rate": 1,
+          "invocation_logs": false
+        },
+        "traces": {
+          "enabled": true,
+          "head_sampling_rate": 1,
+          "persist": true
+        },
+        "issues": {
+          "enabled": true
+        }
+      }
     }
   }
 }

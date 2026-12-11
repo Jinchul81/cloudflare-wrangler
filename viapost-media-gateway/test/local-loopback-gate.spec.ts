@@ -85,31 +85,31 @@ describe("Slice 293 loopback allowance — flag absent (via SELF, pins 1-4)", ()
     await expectError(res, 404, "NOT_FOUND");
   });
 
-  it("pin 4: absent, https://media.viapost.net/x/f.txt -> 404 INVALID_GRANT (off: normal path reaches token verify)", async () => {
+  it("pin 4: absent, https://media.viapost.net/x/f.txt -> 401 INVALID_GRANT (off: normal path reaches token verify)", async () => {
     const res = await SELF.fetch(new Request("https://media.viapost.net/x/f.txt"));
-    await expectError(res, 404, "INVALID_GRANT");
+    await expectError(res, 401, "INVALID_GRANT");
   });
 });
 
 describe('Slice 293 loopback allowance — MEDIA_ALLOW_LOOPBACK_DEV="1" (direct fetch, pins 5-11)', () => {
-  it("pin 5: =\"1\", http://127.0.0.1/x/f.txt -> 404 INVALID_GRANT (on: past both gates to verify)", async () => {
+  it("pin 5: =\"1\", http://127.0.0.1/x/f.txt -> 401 INVALID_GRANT (on: past both gates to verify)", async () => {
     const res = await fetchDirect("http://127.0.0.1/x/f.txt", "1");
-    await expectError(res, 404, "INVALID_GRANT");
+    await expectError(res, 401, "INVALID_GRANT");
   });
 
-  it("pin 6: =\"1\", http://localhost/x/f.txt -> 404 INVALID_GRANT (on: localhost admitted)", async () => {
+  it("pin 6: =\"1\", http://localhost/x/f.txt -> 401 INVALID_GRANT (on: localhost admitted)", async () => {
     const res = await fetchDirect("http://localhost/x/f.txt", "1");
-    await expectError(res, 404, "INVALID_GRANT");
+    await expectError(res, 401, "INVALID_GRANT");
   });
 
-  it("pin 7: =\"1\", http://[::1]/x/f.txt -> 404 INVALID_GRANT (on: [::1] bracket normalization)", async () => {
+  it("pin 7: =\"1\", http://[::1]/x/f.txt -> 401 INVALID_GRANT (on: [::1] bracket normalization)", async () => {
     const res = await fetchDirect("http://[::1]/x/f.txt", "1");
-    await expectError(res, 404, "INVALID_GRANT");
+    await expectError(res, 401, "INVALID_GRANT");
   });
 
-  it("pin 8: =\"1\", https://127.0.0.1/x/f.txt -> 404 INVALID_GRANT (on: https loopback also admitted)", async () => {
+  it("pin 8: =\"1\", https://127.0.0.1/x/f.txt -> 401 INVALID_GRANT (on: https loopback also admitted)", async () => {
     const res = await fetchDirect("https://127.0.0.1/x/f.txt", "1");
-    await expectError(res, 404, "INVALID_GRANT");
+    await expectError(res, 401, "INVALID_GRANT");
   });
 
   it("pin 9: =\"1\", http://media.viapost.net/x/f.txt -> 400 INVALID_PROTOCOL (on: non-loopback http still blocked)", async () => {

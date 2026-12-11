@@ -43,6 +43,7 @@ async function signEnsure(uuid: string, expiresAt: string): Promise<Request> {
     methods: ["GET", "HEAD"],
     deliveryId: "delivery-b12",
     generation: 1,
+    ownerUserId: "00000000-0000-4000-8000-000000000001",
     tenantId: TENANT,
     platformPolicyRevision: 1,
     tenantPolicyVersion: 1,
@@ -110,16 +111,22 @@ describe("B12 emergency key revocation (GRANT_URL_SIGNING_REVOKED_KEY_IDS=7)", (
     expect(await after.text()).not.toContain("0123456789abcdef");
   });
 
-  it("renewal: in-place renewal of a KID-7 grant after revocation -> 409 RENEWAL_REFUSED/UNRETAINED_KID", async () => {
+  it("renewal: re-ensure of a KID-7 grant after revocation fails closed (V2: no fresh signing key -> 500, no URL minted)", async () => {
+    // V2 grant-service has no in-place renewal path and no
+    // RENEWAL_REFUSED result: pickFreshSigningKey() excludes revoked
+    // KID 7 (the sole signing key here) and throws, so the entry
+    // catch returns 500 INTERNAL_ERROR. A fresh URL must never be
+    // minted for the revoked key.
     const url = await ensureOk(UUID_RENEW);
     expect(url).toBeTruthy();
 
     const later = new Date(Date.now() + 7200_000).toISOString();
     const res = await ensure(UUID_RENEW, later, REVOKED_7_ENV);
-    expect(res.status).toBe(409);
-    const body = (await res.json()) as { error: { code: string; reason?: string } };
-    expect(body.error.code).toBe("RENEWAL_REFUSED");
-    expect(body.error.reason).toBe("UNRETAINED_KID");
+    expect(res.status).toBe(500);
+    const text = await res.text();
+    const body = JSON.parse(text) as { error?: { code?: string } };
+    expect(body.error?.code).toBe("INTERNAL_ERROR");
+    expect(text).not.toContain("https://media.viapost.net/");
   });
 
   it("fresh issuance: Ensure with the sole signing key (KID 7) revoked fails closed, no Grant minted", async () => {

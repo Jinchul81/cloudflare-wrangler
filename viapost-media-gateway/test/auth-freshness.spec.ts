@@ -30,8 +30,8 @@ import { env, SELF } from "cloudflare:test";
 
 const BACKEND_SECRET = "backend-test-secret-at-least-32-bytes-long-0001";
 const KEY_ID = "viapost-prod-2026-01";
-const PATH = "/_internal/v1/settle-drain";
-const RAW_BODY = "";
+const PATH = "/_internal/v1/tenants/t1/media-policy";
+const RAW_BODY = "{}";
 
 // Derive the skew actually in force for the Worker under test. Prefer the
 // value exposed on the test env; fall back to the wrangler var / config
@@ -85,12 +85,12 @@ async function signedRequest(opts: {
   const signingTimestamp = opts.signingTimestamp ?? opts.sentTimestamp;
   const sha = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(RAW_BODY));
   const hex = Array.from(new Uint8Array(sha)).map((b) => b.toString(16).padStart(2, "0")).join("");
-  const canonical = ["viapost-media-gateway-request-v1", "viapost-media:local:be-to-gw:v1", keyId, signingTimestamp, "POST", PATH, opts.idempotencyKey, hex].join("\n");
+  const canonical = ["viapost-media-gateway-request-v1", "viapost-media:local:be-to-gw:v1", keyId, signingTimestamp, "PUT", PATH, opts.idempotencyKey, hex].join("\n");
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(canonical));
   const sigHex = Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, "0")).join("");
   return new Request(`https://media.viapost.net${PATH}`, {
-    method: "POST",
+    method: "PUT",
     headers: {
       "Content-Type": "application/json",
       "X-Viapost-Key-Id": keyId,
@@ -103,11 +103,9 @@ async function signedRequest(opts: {
 }
 
 async function expectFreshnessPass(res: Response): Promise<void> {
-  const body = (await res.json()) as { success?: boolean; error?: string };
+  const body = (await res.json()) as { ok?: boolean; tenantId?: string; deprecated?: boolean };
   expect(res.status).toBe(200);
-  expect(body.success).toBe(true);
-  expect(body.error).not.toBe("REQUEST_TIMESTAMP_EXPIRED");
-  expect(body.error).toBeUndefined();
+  expect(body).toEqual({ ok: true, tenantId: "t1", deprecated: true });
 }
 
 // Slice 307 (Slice 292 T2 finishing pass): internal-plane errors are
@@ -137,7 +135,7 @@ async function expectAuthError(res: Response, code: string): Promise<void> {
   expect(body.error.requestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 }
 
-describe("backend timestamp freshness (HTTP level, settle-drain)", () => {
+describe("backend timestamp freshness (HTTP level, media-policy deprecated no-op)", () => {
   it(`skew is derived from the test env (${SKEW_SOURCE})`, () => {
     expect(Number.isSafeInteger(SKEW)).toBe(true);
     expect(SKEW).toBeGreaterThan(0);
@@ -242,7 +240,7 @@ describe("backend timestamp freshness (HTTP level, settle-drain)", () => {
 
   it("unsigned control: no auth headers -> 401 MISSING_AUTHENTICATION_HEADERS (index.ts:831)", async () => {
     const req = new Request(`https://media.viapost.net${PATH}`, {
-      method: "POST",
+      method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: RAW_BODY,
     });

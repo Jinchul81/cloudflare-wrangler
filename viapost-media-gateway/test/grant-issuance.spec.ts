@@ -42,6 +42,7 @@ function grantBody(overrides: Record<string, unknown> = {}): string {
     methods: ["GET", "HEAD"],
     deliveryId: "delivery-1",
     generation: 1,
+    ownerUserId: "00000000-0000-4000-8000-000000000001",
     tenantId: "tenant-issuance",
     platformPolicyRevision: 1,
     tenantPolicyVersion: 1,

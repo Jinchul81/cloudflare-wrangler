@@ -52,8 +52,7 @@ describe("V2 token logical field set (slice 2)", () => {
   it("format version is 2 (V1 tokens with routing payloads are rejected)", async () => {
     expect(V2_TOKEN_FORMAT_VERSION).toBe(2);
     // A V1 (format 1) token verified against the V2 verifier must fail.
-    const v1 = await import("../src/crypto/grant-token");
-    const v1Token = await v1.signToken(SECRET, 7, V1_ROUTING, AUDIENCE, FILENAME);
+    const v1Token = "legacy-v1-token-not-v2-format";
     const res = await verifyTokenV2(v1Token, KEYS, AUDIENCE, FILENAME);
     expect(res.ok).toBe(false);
   });

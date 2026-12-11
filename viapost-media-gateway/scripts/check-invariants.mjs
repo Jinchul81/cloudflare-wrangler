@@ -1,12 +1,9 @@
-// CI guard (package.json `check-invariants`): fails if the production
-// handler bypasses the single stream-started entrypoint, if Grant/Tenant
-// mark order flips, or if the retained-version list is replaced by a
-// numeric lookback window. Runs from the gateway root via node:fs.
-//
-// Observability slice (2026-12-07): also enforces that required custom-span
-// names, structured logger modules, and forbidding secret leak fields stay
-// present. Reader is checked from the gateway tree (../viapost-media-reader).
-import { readFileSync } from "node:fs";
+// CI guard (package.json `check-invariants`): V2 invariants — the six
+// V1/dead DOs are gone (no live bindings/exports/classes in src), no cron
+// `scheduled(` handler, no retained-version/grant-lookup remnants, no
+// Gateway R2 binding or non-empty crons, admission (admitGrant) before any
+// Reader fetch on the GET path, and the secret-leak/observability guards.
+import { readFileSync, existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -21,28 +18,61 @@ const fail = (msg) => {
   process.exitCode = 1;
 };
 
-// --- Retained versions --------------------------------------------------
-const cfgSrc = read("src/config.ts");
-if (!cfgSrc.includes("RETAINED_DELIVERY_VERSIONS")) fail("config.ts must declare RETAINED_DELIVERY_VERSIONS (explicit list)");
-if (/RETAINED_VERSION_LOOKBACK/.test(cfgSrc)) fail("RETAINED_VERSION_LOOKBACK window must not exist");
+const DELETED_CLASSES = ["IdempotencyIndexDO", "ShardAllocatorDO", "GrantGroupDO", "TenantQuotaDO", "UserAccessDO", "RevocationStoreDO"];
+const DELETED_BINDINGS = ["IDEMPOTENCY_INDEX", "SHARD_ALLOCATOR", "GRANT_GROUP", "TENANT_QUOTA", "USER_ACCESS", "REVOCATION_STORE"];
 
-// --- Stream-started wiring ---------------------------------------------
+// --- V1 DO teardown -----------------------------------------------------
+for (const f of ["idempotency-index", "shard-allocator", "grant-group", "tenant-quota", "user-access", "revocation-store"]) {
+  if (existsSync(resolve(root, `src/durable-objects/${f}.ts`))) fail(`deleted DO file must not exist: src/durable-objects/${f}.ts`);
+}
 const indexSrc = read("src/index.ts");
-if (!indexSrc.includes("markStreamStartedBoth")) fail("index.ts must call markStreamStartedBoth");
-if (/\.markStreamStarted\(/.test(indexSrc)) fail("index.ts must not call low-level Grant .markStreamStarted()");
-if (/\.markTenantStreamStarted\(/.test(indexSrc)) fail("index.ts must not call low-level Tenant .markTenantStreamStarted()");
+for (const c of DELETED_CLASSES) {
+  if (new RegExp(`export\\s*\\{\\s*${c}\\s*\\}`).test(indexSrc)) fail(`index.ts must not export deleted class ${c}`);
+}
+for (const rel of ["src/index.ts", "src/config.ts", "src/crypto/keyring.ts", "src/validate.ts"]) {
+  const src = read(rel);
+  if (/scheduled\s*\(/.test(src)) fail(`${rel} must not contain a scheduled( handler`);
+  if (src.includes("RETAINED_DELIVERY_VERSIONS")) fail(`${rel} must not reference RETAINED_DELIVERY_VERSIONS`);
+  if (src.includes("GRANT_LOOKUP_KEYRING")) fail(`${rel} must not reference GRANT_LOOKUP_KEYRING`);
+  if (src.includes("SHARD_COUNT_BY_VERSION")) fail(`${rel} must not reference SHARD_COUNT_BY_VERSION`);
+  for (const b of DELETED_BINDINGS) {
+    if (new RegExp(`\\b${b}\\b`).test(src)) fail(`${rel} must not reference deleted binding ${b}`);
+  }
+}
+// Only OwnerMediaDO + MediaDeletionDO exported from entrypoint.
+if (!/export \{ OwnerMediaDO \}/.test(indexSrc.split("export default")[1] ?? "")) {
+  // exports live at file bottom after default fetch handler
+  if (!indexSrc.includes('export { OwnerMediaDO } from "./durable-objects/owner-media"')) fail("index.ts must export OwnerMediaDO");
+}
+if (!indexSrc.includes('export { MediaDeletionDO } from "./durable-objects/media-deletion"')) fail("index.ts must export MediaDeletionDO");
 
-const svcSrc = read("src/services/byte-quota-service.ts");
-const gIdx = svcSrc.indexOf("markStreamStarted(reservationId)");
-const tIdx = svcSrc.indexOf("markTenantStreamStarted(reservationId)");
-if (gIdx === -1 || tIdx === -1) fail("byte-quota-service must mark both legs");
-else if (gIdx > tIdx) fail("byte-quota-service must mark Grant BEFORE Tenant (Grant is authority)");
+// --- Wrangler config ----------------------------------------------------
+const wrangler = JSON.parse(read("wrangler.jsonc"));
+for (const scope of [wrangler, wrangler.env?.staging]) {
+  if (!scope) continue;
+  if (scope.r2_buckets && scope.r2_buckets.length > 0) fail("gateway wrangler.jsonc must not declare r2_buckets (MEDIA_BUCKET)");
+  const crons = scope.triggers?.crons ?? [];
+  if (crons.length > 0) fail("gateway wrangler.jsonc must not declare non-empty crons");
+  for (const b of scope.durable_objects?.bindings ?? []) {
+    if (DELETED_CLASSES.includes(b.class_name)) fail(`gateway wrangler.jsonc binding ${b.name} must not use deleted class ${b.class_name}`);
+  }
+}
+for (const c of DELETED_CLASSES) {
+  const exp = wrangler.exports?.[c];
+  if (exp && !(exp.type === "durable-object" && exp.state === "deleted")) fail(`deleted class ${c} must be a state:deleted tombstone in exports`);
+}
+for (const c of ["OwnerMediaDO", "MediaDeletionDO"]) {
+  if (wrangler.exports?.[c]?.type !== "durable-object" || wrangler.exports?.[c]?.state === "deleted") fail(`exports.${c} must be live`);
+}
 
-const tenantSrc = read("src/durable-objects/tenant-quota.ts");
-if (/GRANT_GROUP/.test(tenantSrc)) fail("TenantQuotaDO must not reference GRANT_GROUP");
-if (tenantSrc.includes("pendingSettlementIntents")) fail("TenantQuotaDO must not read Grant settlement_intents");
+// --- Admission before Reader fetch (GET path) ---------------------------
+const getIdx = indexSrc.indexOf("stub.admitGrant(");
+const readerIdx = indexSrc.indexOf("proxyToReader(env, request, objectKey");
+if (getIdx === -1) fail("index.ts GET path must call admitGrant");
+else if (readerIdx === -1) fail("index.ts GET path must fetch via proxyToReader");
+else if (getIdx > readerIdx) fail("admitGrant must precede Reader fetch on the GET path");
 
-// --- Observability ------------------------------------------------------
+// --- Observability / secret-leak guards (preserved) ---------------------
 const loggerSrc = read("src/observability/logger.ts");
 if (!loggerSrc.includes("FORBIDDEN_LOG_FIELDS")) fail("gateway logger must declare FORBIDDEN_LOG_FIELDS");
 for (const forbidden of ["hmacSecret", "grantToken", "clientIp", "r2ObjectKey"]) {
@@ -63,12 +93,6 @@ for (const name of [
 ]) {
   if (!spansSrc.includes(name)) fail(`SPAN_NAMES missing ${name}`);
 }
-if (!indexSrc.includes("tracing.enterSpan")) fail("index.ts must use tracing.enterSpan");
-if (!indexSrc.includes("media.delivery.completed")) fail("index.ts must log media.delivery.completed");
-if (!indexSrc.includes('from "./observability/logger"') && !indexSrc.includes("from '../src/observability/logger'")) {
-  // import path may be "./observability/logger"
-  if (!indexSrc.includes("./observability/logger")) fail("index.ts must import structured logger");
-}
 
 // Reader invariants
 const readerLogger = readReader("src/observability/logger.ts");
@@ -80,7 +104,4 @@ const readerIndex = readReader("src/index.ts");
 if (!readerIndex.includes("media.reader.completed")) fail("reader must log media.reader.completed");
 if (!readerIndex.includes("tracing.enterSpan")) fail("reader must use tracing.enterSpan");
 
-const contract = read("../docs/contracts/media-delivery-v1.md");
-if (!/retained|RETAINED/i.test(contract)) console.warn("[check-invariants] contract does not mention retained versions");
-
-if (!process.exitCode) console.log("[check-invariants] stream-started + retained-version + observability invariants hold.");
+if (!process.exitCode) console.log("[check-invariants] V2 teardown + admission-before-reader + observability invariants hold.");

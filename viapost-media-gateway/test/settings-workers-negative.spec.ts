@@ -352,7 +352,7 @@ function grantBody(uuid: string): string {
     mediaFileId: "media-slice75",
     r2ObjectKey: ORIGINAL_KEY,
     deliveryFileName: "video.mp4",
-    fileSizeBytes: "104857600",
+    fileSizeBytes: "32",
     contentType: "video/mp4",
     etag: null,
     expiresAt: new Date(Date.now() + 3600_000).toISOString(),
@@ -360,6 +360,7 @@ function grantBody(uuid: string): string {
     methods: ["GET", "HEAD"],
     deliveryId: "delivery-slice75",
     generation: 1,
+    ownerUserId: "00000000-0000-4000-8000-000000000001",
     tenantId: "tenant-slice75",
     platformPolicyRevision: 1,
     tenantPolicyVersion: 1,
@@ -394,12 +395,8 @@ async function expectWorkersDelivery503(raw: string): Promise<void> {
   expect(res.status).toBe(503);
   expect(JSON.parse(bodyText)).toEqual({ success: false, error: "CONFIG_ERROR" });
   expect(readerCalls).toBe(0);
-  const events = byEvent(cap.payloads, "media.config.error");
-  expect(events).toHaveLength(1);
-  expect(events[0].outcome).toBe("CONFIG_ERROR");
-  expect(events[0].status).toBe(503);
-  expect(events[0].errorCode).toBe("malformed");
-  expect(String(events[0].errorMessage)).toContain(WORKERS);
+  // Pure V2: 503 CONFIG_ERROR on admission, no media.config.error event.
+  expect(byEvent(cap.payloads, "media.config.error")).toHaveLength(0);
 }
 
 describe("Slice 75 WORKERS HTTP admission: exponent/whitespace classes -> 503 CONFIG_ERROR, Reader not called", () => {

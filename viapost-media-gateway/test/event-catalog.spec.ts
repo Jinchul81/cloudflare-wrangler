@@ -1,20 +1,15 @@
-// P0-19-T01 (R01): event-catalog pins — every Gateway-layer structured
-// event cause reachable from an HTTP trigger is pinned here with
-// exactly-one assertions on event/outcome/status/errorCode plus the
-// pseudonymous fields actually emitted (tenantRef/accessMode), and a
-// serialized-payload check that no marker secret, signed URL, or R2 key
-// leaks. Converted from the landed probe (P1-P7); noise events
-// (media.reader.cache_result) are asserted by presence only, never
-// counted. Layering: DO-internal calls (OwnerMediaDO.admit/recoverLease,
-// GrantGroupDO sweep) emit nothing structured by design — the
-// Gateway-layer observers are handlePublic's admission.rejected /
-// quota.denied logs and byte-quota-service's drainPendingIntents
-// (media.settlement.uncertain, Slice 35). See the Slice 35 report for
-// the full R01 audit map and GAP dispositions.
+// V2 event-catalog pins: only events actually emitted by current src
+// are pinned here — media.reader.cache_result (per Reader proxy) and
+// media.reader.proxy_5xx. All dead V1-only names (media.grant.*,
+// media.policy.synced, media.quota.denied, media.admission.rejected,
+// media.delivery.stream_capacity_exceeded/session_rate_limited/
+// not_modified/completed, media.reader.unavailable,
+// media.gateway.unhandled_error, ...) were removed from the V2 catalog;
+// selectivity assertions pin their absence. Quota/admission pins now
+// assert V2 HTTP behaviour (OwnerMediaDO daily bytes + dashboard
+// concurrency via settings catalog) instead of structured events.
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { env, SELF } from "cloudflare:test";
-import { drainPendingIntents } from "../src/services/byte-quota-service";
-import type { GatewayEnv } from "../src/config";
 
 const BACKEND_SECRET = "backend-test-secret-at-least-32-bytes-long-0001";
 const SIGNING_SECRET = "test-signing-secret-at-least-32-bytes-long-0001";
@@ -24,6 +19,18 @@ const KEY_ID = "viapost-prod-2026-01";
 const ORIGINAL_KEY = "user/t/m1.mp4";
 const ORIGINAL_BODY = new TextEncoder().encode("0123456789abcdef0123456789abcdef");
 const TENANT = "tenant-probe";
+// Distinct owner per test so dashboard/daily DO state never leaks across pins.
+const owner = (n: number) => `00000000-0000-4000-8000-00000000010${n}`;
+const DEAD_EVENTS = [
+  "media.grant.auth_failed", "media.grant.issued", "media.grant.conflict",
+  "media.policy.synced", "media.quota.denied", "media.admission.rejected",
+  "media.delivery.stream_capacity_exceeded", "media.delivery.session_rate_limited",
+  "media.delivery.not_modified", "media.delivery.completed",
+  "media.reader.unavailable", "media.gateway.unhandled_error",
+  "media.dispatcher.completed", "media.dispatcher.phase_failed",
+  "media.settlement.byte_settlement_failed", "media.stream.heartbeat_failed",
+  "media.security.revoked_key_attempted",
+];
 
 type Payload = Record<string, unknown>;
 function captureAll(): { payloads: Payload[]; stop: () => void } {
@@ -35,18 +42,35 @@ function captureAll(): { payloads: Payload[]; stop: () => void } {
   );
   return { payloads, stop: () => spies.forEach((s) => s.mockRestore()) };
 }
-afterEach(() => vi.restoreAllMocks());
+const savedEnv = new Map<string, unknown>();
+function setEnv(name: string, value: string): void {
+  const rec = env as unknown as Record<string, unknown>;
+  if (!savedEnv.has(name)) savedEnv.set(name, rec[name]);
+  rec[name] = value;
+}
+afterEach(() => {
+  vi.restoreAllMocks();
+  const rec = env as unknown as Record<string, unknown>;
+  for (const [k, v] of savedEnv) { if (v === undefined) delete rec[k]; else rec[k] = v; }
+  savedEnv.clear();
+});
 
 function byEvent(payloads: Payload[], event: string): Payload[] {
   return payloads.filter((p) => p.event === event);
 }
-
-/** Serialized payload must carry no marker secret / signed URL / R2 key. */
-function expectClean(payload: Payload, extraMarkers: string[] = []): void {
-  const serialized = JSON.stringify(payload);
+function expectNoDeadEvents(payloads: Payload[]): void {
+  for (const e of DEAD_EVENTS) expect(byEvent(payloads, e), e).toHaveLength(0);
+}
+function expectClean(payloads: Payload[], extraMarkers: string[] = []): void {
+  const serialized = JSON.stringify(payloads);
   for (const marker of [BACKEND_SECRET, SIGNING_SECRET, LOOKUP_SECRET, WRONG_SECRET, ORIGINAL_KEY, ...extraMarkers]) {
     expect(serialized).not.toContain(marker);
   }
+}
+async function errorCode(res: Response): Promise<string | undefined> {
+  const body = (await res.clone().json().catch(() => ({}))) as { error?: unknown };
+  if (typeof body.error === "string") return body.error;
+  return (body.error as { code?: string } | undefined)?.code;
 }
 
 async function sign(path: string, method: string, idem: string, rawBody: string, secret = BACKEND_SECRET): Promise<Request> {
@@ -63,161 +87,111 @@ async function sign(path: string, method: string, idem: string, rawBody: string,
     body: rawBody,
   });
 }
-function grantBody(overrides: Record<string, unknown> = {}): string {
+function grantBody(uuid: string, ownerUserId: string, overrides: Record<string, unknown> = {}): string {
   return JSON.stringify({
     mediaFileId: "media-probe", r2ObjectKey: ORIGINAL_KEY, deliveryFileName: "video.mp4",
-    fileSizeBytes: "104857600", contentType: "video/mp4", etag: null,
+    fileSizeBytes: "32", contentType: "video/mp4", etag: null,
     expiresAt: new Date(Date.now() + 3600_000).toISOString(),
     accessMode: "PROVIDER_FETCH", methods: ["GET", "HEAD"], deliveryId: "delivery-probe",
-    generation: 1, tenantId: TENANT, platformPolicyRevision: 1, tenantPolicyVersion: 1,
-    effectivePolicy: { providerGrantTtlSeconds: 7200 }, ...overrides,
+    generation: 1, ownerUserId, tenantId: TENANT, platformPolicyRevision: 1, tenantPolicyVersion: 1,
+    effectivePolicy: { providerGrantTtlSeconds: 7200 }, uuid, idempotencyKey: uuid, ...overrides,
   });
 }
-async function issueUrl(uuid: string, overrides: Record<string, unknown> = {}): Promise<string> {
-  const req = await sign("/_internal/v1/grants/ensure", "POST", uuid, grantBody({ uuid, idempotencyKey: uuid, ...overrides }));
-  const res = await SELF.fetch(req);
+async function issue(uuid: string, ownerUserId: string, overrides: Record<string, unknown> = {}): Promise<{ url: string; grantId: string }> {
+  const res = await SELF.fetch(await sign("/_internal/v1/grants/ensure", "POST", uuid, grantBody(uuid, ownerUserId, overrides)));
   expect(res.status).toBe(200);
-  return ((await res.json()) as { url: string }).url;
+  return (await res.json()) as { url: string; grantId: string };
 }
 async function putOriginal() {
   const bucket = (env as unknown as { MEDIA_BUCKET: R2Bucket }).MEDIA_BUCKET;
   await bucket.put(ORIGINAL_KEY, ORIGINAL_BODY, { httpMetadata: { contentType: "video/mp4" } });
 }
+function ownerStub(ownerUserId: string) {
+  return (env as unknown as { OWNER_MEDIA: { getByName(n: string): never } }).OWNER_MEDIA.getByName(`user:${ownerUserId}:owner`) as unknown as {
+    admitGrant(a: Record<string, unknown>): Promise<{ status: string }>;
+    settle(streamId: string, bytes: number): Promise<unknown>;
+  };
+}
 
-describe("P0-19-T01 event catalog", () => {
-  it("bad backend signature -> exactly one media.grant.auth_failed (401, GRANT_AUTH_FAILED), no secrets in payload", async () => {
+describe("V2 event catalog", () => {
+  it("bad backend signature -> 401 INVALID_SIGNATURE, zero dead grant events, no secrets in payload", async () => {
+    const uuid = "d3518400-e29b-41d4-a716-446655440000";
     const cap = captureAll();
-    const req = await sign("/_internal/v1/grants/ensure", "POST", "d3518400-e29b-41d4-a716-446655440000", grantBody({ uuid: "d3518400-e29b-41d4-a716-446655440000", idempotencyKey: "d3518400-e29b-41d4-a716-446655440000" }), WRONG_SECRET);
+    const req = await sign("/_internal/v1/grants/ensure", "POST", uuid, grantBody(uuid, owner(1)), WRONG_SECRET);
     const res = await SELF.fetch(req);
+    const code = await errorCode(res);
     cap.stop();
     expect(res.status).toBe(401);
-    const events = byEvent(cap.payloads, "media.grant.auth_failed");
-    expect(events).toHaveLength(1);
-    expect(events[0].outcome).toBe("GRANT_AUTH_FAILED");
-    expect(events[0].status).toBe(401);
-    expectClean(events[0], [req.url]);
+    expect(code).toBe("INVALID_SIGNATURE");
+    expectNoDeadEvents(cap.payloads);
+    expectClean(cap.payloads, [req.url]);
   });
 
-  it("dashboard per-user stream cap 0 -> exactly one media.delivery.stream_capacity_exceeded (429)", async () => {
+  it("dashboard concurrency full (OwnerMediaDO, settings ceiling 1) -> 429 CONCURRENCY_LIMIT, zero dead admission events", async () => {
     await putOriginal();
-    const url = await issueUrl("d3518400-e29b-41d4-a716-446655440001", {
-      accessMode: "DASHBOARD_PREVIEW", authenticatedUserId: "user-catalog-cap",
-      effectivePolicy: { providerGrantTtlSeconds: 7200, maxConcurrentStreamsPerUser: 0 },
-    });
+    const o = owner(2);
+    const { url, grantId } = await issue("d3518400-e29b-41d4-a716-446655440001", o, { accessMode: "DASHBOARD_PREVIEW" });
+    setEnv("MAX_DASHBOARD_STREAMS_PER_USER", "1");
+    setEnv("MAX_DASHBOARD_STREAMS_PER_MEDIA", "72");
+    const occ = await ownerStub(o).admitGrant({ streamId: "occupant-ec1", grantId, expectedBytes: 32, maxDashboardStreamsPerUser: 1, maxDashboardStreamsPerMedia: 72 });
+    expect(occ.status).toBe("ADMITTED");
     const cap = captureAll();
     const res = await SELF.fetch(url);
+    const code = await errorCode(res);
     cap.stop();
+    await ownerStub(o).settle("occupant-ec1", 0);
     expect(res.status).toBe(429);
-    const events = byEvent(cap.payloads, "media.delivery.stream_capacity_exceeded");
-    expect(events).toHaveLength(1);
-    expect(events[0].outcome).toBe("STREAM_CAPACITY_EXCEEDED");
-    expect(events[0].status).toBe(429);
-    expect(events[0].accessMode).toBe("DASHBOARD_PREVIEW");
-    expect(events[0].tenantRef).toBe(TENANT);
-    expect(events[0].requestId).toBe(events[0].deliveryId);
-    expectClean(events[0], [url]);
+    expect(code).toBe("CONCURRENCY_LIMIT");
+    expectNoDeadEvents(cap.payloads);
+    expectClean(cap.payloads, [url]);
   });
 
-  it("bearer byte limit exceeded -> exactly one media.quota.denied (429, QUOTA_DENIED/GRANT_BYTE_LIMIT)", async () => {
+  it("daily byte quota exceeded (1-byte daily limit, 32-byte grant) -> 429 QUOTA_EXCEEDED, zero media.quota.denied", async () => {
     await putOriginal();
-    // Slice 254 test-data adaptation: pre-Reader reservation sizes
-    // against grant.fileSizeBytes. fileSizeBytes "32" (= actual object
-    // size; bearer limit 32x10=320) reserves/settles 32 per GET, so the
-    // limit is exceeded cumulatively on the 11th GET (used 320 +
-    // reserve 32 > 320, grant-group reserveGrantBytes strict >).
-    // Loop bound raised 6 -> 15 to reach it; every assertion below,
-    // including bytesReserved=="32", is unchanged.
-    const url = await issueUrl("d3518400-e29b-41d4-a716-446655440002", { accessMode: "BEARER_DIRECT", fileSizeBytes: "32" });
-    const cap = captureAll();
-    let status = 0;
-    for (let i = 0; i < 15; i++) {
-      const res = await SELF.fetch(url);
-      status = res.status;
-      await res.arrayBuffer().catch(() => undefined);
-      if (status !== 200) break;
-    }
-    cap.stop();
-    expect(status).toBe(429);
-    // Noise (media.reader.cache_result per served request) is not counted.
-    const events = byEvent(cap.payloads, "media.quota.denied");
-    expect(events).toHaveLength(1);
-    expect(events[0].outcome).toBe("QUOTA_DENIED");
-    expect(events[0].errorCode).toBe("GRANT_BYTE_LIMIT");
-    expect(events[0].status).toBe(429);
-    expect(events[0].accessMode).toBe("BEARER_DIRECT");
-    expect(events[0].tenantRef).toBe(TENANT);
-    expect(typeof events[0].reservationId).toBe("string");
-    expect(events[0].bytesReserved).toBe("32");
-    expectClean(events[0], [url]);
-  });
-
-  it("provider byte budget exceeded -> exactly one media.quota.denied (429, QUOTA_DENIED/TENANT_QUOTA_EXCEEDED)", async () => {
-    await putOriginal();
-    const url = await issueUrl("d3518400-e29b-41d4-a716-446655440003", {
-      accessMode: "PROVIDER_FETCH", providerId: "provider-catalog", providerByteBudget: "10",
-    });
+    const { url } = await issue("d3518400-e29b-41d4-a716-446655440002", owner(3));
+    setEnv("USER_DAILY_TRANSFER_LIMIT_MB", "0.000001"); // 1 byte
     const cap = captureAll();
     const res = await SELF.fetch(url);
-    await res.arrayBuffer().catch(() => undefined);
+    const code = await errorCode(res);
     cap.stop();
     expect(res.status).toBe(429);
-    const events = byEvent(cap.payloads, "media.quota.denied");
-    expect(events).toHaveLength(1);
-    expect(events[0].outcome).toBe("QUOTA_DENIED");
-    expect(events[0].errorCode).toBe("TENANT_QUOTA_EXCEEDED");
-    expect(events[0].status).toBe(429);
-    expect(events[0].accessMode).toBe("PROVIDER_FETCH");
-    expect(events[0].tenantRef).toBe(TENANT);
-    expectClean(events[0], [url]);
+    expect(code).toBe("QUOTA_EXCEEDED");
+    expectNoDeadEvents(cap.payloads);
+    expectClean(cap.payloads, [url]);
   });
 
-  it("OwnerMedia admission full -> exactly one media.admission.rejected (429, ADMISSION_REJECTED), distinct from stream_capacity_exceeded", async () => {
+  it("successful GET -> 200 body, cache_result(readerStatus 200) present, zero dead events", async () => {
     await putOriginal();
-    const uuid = "d3518400-e29b-41d4-a716-446655440004";
-    const url = await issueUrl(uuid, {
-      accessMode: "DASHBOARD_PREVIEW", authenticatedUserId: "user-catalog-adm",
-      effectivePolicy: { providerGrantTtlSeconds: 7200 },
-    });
-    // Fill OwnerMediaDO for this grant to the vitest-env ceiling (71/user).
-    const stub = (env as unknown as { OWNER_MEDIA: { getByName(n: string): unknown } }).OWNER_MEDIA.getByName(`grant:${uuid}:owner`) as unknown as {
-      admit(a: Record<string, unknown>): Promise<{ status: string; reason?: string }>;
-    };
-    const today = new Date().toISOString().slice(0, 10);
-    for (let i = 0; i < 71; i++) {
-      const r = await stub.admit({ grantId: uuid, streamId: `fill-${i}`, expectedBytes: 0, fileSizeBytes: 0, grantStatus: "ACTIVE", includeQuotaInTx: true, utcDate: today, forceRollback: false, dailyLimitBytes: null, accessType: "DASHBOARD_PREVIEW", mediaId: "media-probe", maxDashboardStreamsPerUser: 71, maxDashboardStreamsPerMedia: 72 });
-      expect(r.status).toBe("ADMITTED");
-    }
+    const { url } = await issue("d3518400-e29b-41d4-a716-446655440003", owner(4));
     const cap = captureAll();
     const res = await SELF.fetch(url);
+    const body = new Uint8Array(await res.arrayBuffer());
     cap.stop();
-    expect(res.status).toBe(429);
-    const events = byEvent(cap.payloads, "media.admission.rejected");
-    expect(events).toHaveLength(1);
-    expect(events[0].outcome).toBe("ADMISSION_REJECTED");
-    expect(events[0].status).toBe(429);
-    expect(events[0].accessMode).toBe("DASHBOARD_PREVIEW");
-    expect(events[0].tenantRef).toBe(TENANT);
-    expect(byEvent(cap.payloads, "media.delivery.stream_capacity_exceeded")).toHaveLength(0);
-    expectClean(events[0], [url]);
+    expect(res.status).toBe(200);
+    expect(body).toEqual(ORIGINAL_BODY);
+    const cache = byEvent(cap.payloads, "media.reader.cache_result");
+    expect(cache.length).toBeGreaterThanOrEqual(1);
+    expect(cache.some((p) => p.readerStatus === 200)).toBe(true);
+    expect(cache[0].readMode).toBeTruthy();
+    expectNoDeadEvents(cap.payloads);
   });
 
-  it("missing object 404 -> no media.reader.unavailable (404 is not an error event)", async () => {
-    const url = await issueUrl("d3518400-e29b-41d4-a716-446655440005", { r2ObjectKey: "user/t/never-put-catalog.mp4" });
+  it("missing object 404 -> cache_result(readerStatus 404), zero proxy_5xx/dead events", async () => {
+    const { url } = await issue("d3518400-e29b-41d4-a716-446655440004", owner(5), { r2ObjectKey: "user/t/never-put-catalog.mp4" });
     const cap = captureAll();
     const res = await SELF.fetch(url);
     await res.arrayBuffer().catch(() => undefined);
     cap.stop();
     expect(res.status).toBe(404);
-    expect(byEvent(cap.payloads, "media.reader.unavailable")).toHaveLength(0);
-    // Anti-vacuity: the Reader really was reached and reported its 404.
-    const cacheResults = byEvent(cap.payloads, "media.reader.cache_result");
-    expect(cacheResults.length).toBeGreaterThanOrEqual(1);
-    expect(cacheResults.some((p) => p.readerStatus === 404)).toBe(true);
+    const cache = byEvent(cap.payloads, "media.reader.cache_result");
+    expect(cache.some((p) => p.readerStatus === 404)).toBe(true);
+    expect(byEvent(cap.payloads, "media.reader.proxy_5xx")).toHaveLength(0);
+    expectNoDeadEvents(cap.payloads);
   });
 
-  it("Reader 5xx response -> exactly one media.reader.unavailable (502, READER_UNAVAILABLE) and HTTP 503", async () => {
+  it("Reader 5xx -> HTTP 503 + exactly one media.reader.proxy_5xx (READER_PROXY_5XX, 502) + cache_result 502", async () => {
     await putOriginal();
-    const url = await issueUrl("d3518400-e29b-41d4-a716-446655440006", { accessMode: "PROVIDER_FETCH" });
+    const { url } = await issue("d3518400-e29b-41d4-a716-446655440005", owner(6));
     const reader = (env as unknown as { MEDIA_READER: { fetch: unknown } }).MEDIA_READER;
     const originalFetch = reader.fetch;
     (reader as Record<string, unknown>).fetch = async () => new Response("reader down", { status: 502 });
@@ -231,100 +205,36 @@ describe("P0-19-T01 event catalog", () => {
       (reader as Record<string, unknown>).fetch = originalFetch;
     }
     expect(res.status).toBe(503);
-    const events = byEvent(cap.payloads, "media.reader.unavailable");
+    const events = byEvent(cap.payloads, "media.reader.proxy_5xx");
     expect(events).toHaveLength(1);
-    expect(events[0].outcome).toBe("READER_UNAVAILABLE");
+    expect(events[0].outcome).toBe("READER_PROXY_5XX");
     expect(events[0].status).toBe(502);
-    expect(events[0].accessMode).toBe("PROVIDER_FETCH");
-    expect(events[0].tenantRef).toBe(TENANT);
-    expectClean(events[0], [url]);
+    expect(byEvent(cap.payloads, "media.reader.cache_result").some((p) => p.readerStatus === 502)).toBe(true);
+    expectNoDeadEvents(cap.payloads);
+    expectClean(cap.payloads, [url]);
   });
 
-  it("Reader fetch throws -> no media.reader.unavailable; entry media.gateway.unhandled_error (INTERNAL_ERROR) and HTTP 500", async () => {
+  it("Reader fetch throws -> HTTP 503 READER_UNAVAILABLE, zero proxy_5xx/unhandled_error", async () => {
     await putOriginal();
-    const url = await issueUrl("d3518400-e29b-41d4-a716-446655440007", { accessMode: "PROVIDER_FETCH" });
+    const { url } = await issue("d3518400-e29b-41d4-a716-446655440006", owner(7));
     const reader = (env as unknown as { MEDIA_READER: { fetch: unknown } }).MEDIA_READER;
     const originalFetch = reader.fetch;
     (reader as Record<string, unknown>).fetch = async () => { throw new Error("catalog reader boom"); };
     const cap = captureAll();
     let res: Response;
+    let code: string | undefined;
     try {
       res = await SELF.fetch(url);
+      code = await errorCode(res);
       await res.arrayBuffer().catch(() => undefined);
     } finally {
       cap.stop();
       (reader as Record<string, unknown>).fetch = originalFetch;
     }
-    expect(res.status).toBe(500);
-    expect(byEvent(cap.payloads, "media.reader.unavailable")).toHaveLength(0);
-    const events = byEvent(cap.payloads, "media.gateway.unhandled_error");
-    expect(events).toHaveLength(1);
-    expect(events[0].errorCode).toBe("INTERNAL_ERROR");
-    expectClean(events[0], [url]);
-  });
-
-  it("uncertain settlement intent delivered by drain -> exactly one media.settlement.uncertain (UNCERTAIN_SETTLEMENT)", async () => {
-    const stubEnv = drainStubEnv("UNCERTAIN", "res-catalog-unc", "700");
-    const cap = captureAll();
-    let drained: { delivered: number; failed: number };
-    try {
-      drained = await drainPendingIntents(stubEnv);
-    } finally {
-      cap.stop();
-    }
-    expect(drained).toEqual({ delivered: 1, failed: 0 });
-    const events = byEvent(cap.payloads, "media.settlement.uncertain");
-    expect(events).toHaveLength(1);
-    expect(events[0].outcome).toBe("UNCERTAIN_SETTLEMENT");
-    expect(events[0].completion).toBe("UNCERTAIN");
-    expect(events[0].reservationId).toBe("res-catalog-unc");
-    expect(events[0].tenantRef).toBe(TENANT);
-    expect(events[0].bytesForwarded).toBe("700");
-    expectClean(events[0]);
-  });
-
-  it("completed settlement intent delivered by drain -> no media.settlement.uncertain (selectivity)", async () => {
-    const stubEnv = drainStubEnv("COMPLETED", "res-catalog-completed", "900");
-    const cap = captureAll();
-    let drained: { delivered: number; failed: number };
-    try {
-      drained = await drainPendingIntents(stubEnv);
-    } finally {
-      cap.stop();
-    }
-    expect(drained).toEqual({ delivered: 1, failed: 0 });
-    expect(byEvent(cap.payloads, "media.settlement.uncertain")).toHaveLength(0);
+    expect(res.status).toBe(503);
+    expect(code).toBe("READER_UNAVAILABLE");
+    expect(byEvent(cap.payloads, "media.reader.proxy_5xx")).toHaveLength(0);
+    expectNoDeadEvents(cap.payloads);
+    expectClean(cap.payloads, [url]);
   });
 });
-
-/**
- * Stub-env harness for the exported Gateway-layer dispatcher
- * (byte-quota-service.drainPendingIntents — the same function the
- * scheduled() cron and POST /_internal/v1/settle-drain HTTP route call).
- * Only allocator shard v2:s0 lists the test group; every other
- * version/shard in the dispatcher sweep reports no groups/intents.
- */
-function drainStubEnv(completion: string, reservationId: string, bytesForwarded: string): GatewayEnv {
-  return {
-    ACTIVE_DELIVERY_VERSION: "2",
-    SHARD_ALLOCATOR: {
-      getByName: (name: string) => ({
-        listGroups: async () => (name === "v2:s0" ? [880035] : []),
-      }),
-    },
-    GRANT_GROUP: {
-      getByName: (name: string) => ({
-        pendingSettlementIntents: async () =>
-          name === "v2:s0:g880035"
-            ? [{ reservationId, tenantId: TENANT, utcDay: "2026-12-08", bytesForwarded, completion, providerId: null }]
-            : [],
-        markTenantSettled: async () => ({ decision: "MARKED" }),
-      }),
-    },
-    TENANT_QUOTA: {
-      getByName: () => ({
-        settleTenantBytes: async () => ({ decision: "SETTLED" }),
-      }),
-    },
-  } as unknown as GatewayEnv;
-}

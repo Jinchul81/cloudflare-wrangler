@@ -250,10 +250,15 @@ describe("U-03 gateway fetch: 8-line acceptance and rejection", () => {
 
 describe("U-03 gateway fetch: skew endpoints (default 300s window)", () => {
   const SKEW = 300;
+  // V2 deleted POST /_internal/v1/settle-drain (404 pre-auth). The
+  // authenticated no-op PUT media-policy route is the live route whose
+  // 200/401 surface proves the skew window unchanged.
+  const SKEW_PATH = "/_internal/v1/tenants/tenant-u03/media-policy";
   async function settleDrainAt(ts: string): Promise<FetchOutcome> {
-    const bodyHash = await sha256Hex(new TextEncoder().encode(""));
-    const sig = await hmacHex(SECRET, canonical8("viapost-media:local:be-to-gw:v1", KEY_ID, ts, "POST", "/_internal/v1/settle-drain", "idem-skew", bodyHash));
-    return fetchSigned({ path: "/_internal/v1/settle-drain", method: "POST", body: "", idem: "idem-skew", signature: sig, ts });
+    const body = "{}";
+    const bodyHash = await sha256Hex(new TextEncoder().encode(body));
+    const sig = await hmacHex(SECRET, canonical8("viapost-media:local:be-to-gw:v1", KEY_ID, ts, "PUT", SKEW_PATH, "idem-skew", bodyHash));
+    return fetchSigned({ path: SKEW_PATH, method: "PUT", body, idem: "idem-skew", signature: sig, ts });
   }
 
   it("now - skew exactly passes", async () => {

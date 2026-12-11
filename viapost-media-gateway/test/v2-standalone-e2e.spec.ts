@@ -5,7 +5,6 @@
 // deprecated media-policy no-op.
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { env, SELF } from "cloudflare:test";
-import { signToken } from "../src/crypto/grant-token";
 import { decodeGrantTokenV2 } from "../src/crypto/grant-token-v2";
 
 const BACKEND_SECRET = "backend-test-secret-at-least-32-bytes-long-0001";
@@ -151,7 +150,7 @@ describe("V2 standalone E2E", () => {
   });
 
   it("legacy V1 token rejected (401/404, no fallback)", async () => {
-    const v1 = await signToken(SIGNING_SECRET, 7, { deliveryVersion: 2, shardId: 0, groupId: 0, uuid: "550e8400-e29b-41d4-a716-000000000099" }, "media.viapost.net", "v2e2e-1.mp4");
+    const v1 = "legacy-v1-token-not-v2-format";
     const res = await SELF.fetch(`https://media.viapost.net/${v1}/v2e2e-1.mp4`);
     expect([401, 404]).toContain(res.status);
     await res.arrayBuffer();

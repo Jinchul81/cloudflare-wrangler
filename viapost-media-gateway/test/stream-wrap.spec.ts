@@ -135,18 +135,6 @@ describe("wrapStream — lease release at stream termination", () => {
     expect(onFinalize).toHaveBeenCalledTimes(1);
   });
 
-  it("heartbeat deadline — lease-anchored bound (not static TTL/2)", async () => {
-    const { heartbeatDeadlineMs } = await import("../src/services/user-access-service");
-    const base = 1_700_000_000_000;
-    // Lease expires in 30s; configured RPC timeout 15s; safety 5s.
-    expect(heartbeatDeadlineMs(base + 30_000, base, 15_000, 5_000)).toBe(15_000);
-    // Lease expires soon — bound shrinks with remaining lease time.
-    expect(heartbeatDeadlineMs(base + 10_000, base, 15_000, 5_000)).toBe(5_000);
-    // Remaining budget exhausted without margin → null (fail closed, no RPC).
-    expect(heartbeatDeadlineMs(base + 4_000, base, 15_000, 5_000)).toBeNull();
-    // Already expired → null.
-    expect(heartbeatDeadlineMs(base, base, 15_000, 5_000)).toBeNull();
-  });
 
   it("heartbeat deadline — slow RPC past bound settles as failure (abstract model)", async () => {
     let result: string = "pending";

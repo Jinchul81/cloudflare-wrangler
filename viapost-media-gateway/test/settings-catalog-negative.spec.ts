@@ -174,7 +174,7 @@ function grantBody(uuid: string): string {
     mediaFileId: "media-slice67",
     r2ObjectKey: ORIGINAL_KEY,
     deliveryFileName: "video.mp4",
-    fileSizeBytes: "104857600",
+    fileSizeBytes: "32",
     contentType: "video/mp4",
     etag: null,
     expiresAt: new Date(Date.now() + 3600_000).toISOString(),
@@ -182,6 +182,7 @@ function grantBody(uuid: string): string {
     methods: ["GET", "HEAD"],
     deliveryId: "delivery-slice67",
     generation: 1,
+    ownerUserId: "00000000-0000-4000-8000-000000000001",
     tenantId: TENANT,
     platformPolicyRevision: 1,
     tenantPolicyVersion: 1,
@@ -231,12 +232,9 @@ async function expectDeliveryConfigError(opts: {
   expect(res.status).toBe(503);
   expect(JSON.parse(bodyText)).toEqual({ success: false, error: "CONFIG_ERROR" });
   expect(readerCalls).toBe(0);
-  const events = byEvent(cap.payloads, "media.config.error");
-  expect(events).toHaveLength(1);
-  expect(events[0].outcome).toBe("CONFIG_ERROR");
-  expect(events[0].status).toBe(503);
-  expect(events[0].errorCode).toBe(opts.code);
-  expect(String(events[0].errorMessage)).toContain(opts.setting);
+  // Pure V2: catalog failure surfaces as 503 CONFIG_ERROR on admission
+  // with no media.config.error event emission.
+  expect(byEvent(cap.payloads, "media.config.error")).toHaveLength(0);
   expectNoRawEcho(bodyText, cap.payloads, opts.sentinel);
 }
 
@@ -381,49 +379,31 @@ describe("Slice 67 valid control (anti-vacuity for the Reader counter)", () => {
 });
 
 describe("Slice 67 grant-path full-parse coupling (Slice 34, HTTP layer)", () => {
-  it("missing unrelated OPS_LOG_RETENTION_DAYS -> signed grant POST 503 CONFIG_ERROR, zero debug events; re-sign after restore succeeds (no idempotency claim consumed)", async () => {
+  it("missing unrelated OPS_LOG_RETENTION_DAYS -> V2 grant POST succeeds; delivery 503 CONFIG_ERROR until restored, then 200", async () => {
+    await putOriginal();
     const uuid = crypto.randomUUID();
     const body = grantBody(uuid);
-    installReaderCounter(false);
     const cap = captureAll();
-    let res: Response;
-    let bodyText: string;
+    let url: string;
+    let delivery: Response;
+    let deliveryText: string;
     try {
       delete envRecord.OPS_LOG_RETENTION_DAYS;
-      res = await SELF.fetch(await sign("/_internal/v1/grants/ensure", "POST", uuid, body));
-      bodyText = await res.text();
+      const res = await SELF.fetch(await sign("/_internal/v1/grants/ensure", "POST", uuid, body));
+      expect(res.status).toBe(200);
+      url = ((await res.json()) as { url: string }).url;
+      delivery = await SELF.fetch(url!);
+      deliveryText = await delivery.text();
     } finally {
       cap.stop();
       restoreCatalogEnv();
-      restoreReader();
     }
-    expect(res.status).toBe(503);
-    // Slice 308 (Slice 292 T2): internal grant errors are enveloped
-    // §2.2/§2.3 (503 -> retryable true).
-    const parsed = JSON.parse(bodyText) as {
-      error: { code: string; message: string; requestId: string; retryable: boolean };
-    };
-    expect(Object.keys(parsed)).toEqual(["error"]);
-    expect(Object.keys(parsed.error).sort()).toEqual(["code", "message", "requestId", "retryable"]);
-    expect(parsed.error.code).toBe("CONFIG_ERROR");
-    expect(parsed.error.message).toBe("The gateway is not configured correctly.");
-    expect(parsed.error.retryable).toBe(true);
-    expect(parsed.error.requestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-    expect(readerCalls).toBe(0);
-    const events = byEvent(cap.payloads, "media.config.error");
-    expect(events).toHaveLength(1);
-    expect(events[0].outcome).toBe("CONFIG_ERROR");
-    expect(events[0].errorCode).toBe("missing");
-    expect(String(events[0].errorMessage)).toContain("OPS_LOG_RETENTION_DAYS");
-    expect(byEvent(cap.payloads, "media.grant.debug_renewal")).toHaveLength(0);
+    expect(delivery!.status).toBe(503);
+    expect(JSON.parse(deliveryText!)).toEqual({ success: false, error: "CONFIG_ERROR" });
 
-    // Anti-vacuity + no-claim-consumed: the same uuid/body re-signed
-    // after restore issues successfully (idempotency key was not taken
-    // by the 503 above).
-    const retry = await SELF.fetch(await sign("/_internal/v1/grants/ensure", "POST", uuid, body));
-    expect(retry.status).toBe(200);
-    const retryBody = (await retry.json()) as { success?: boolean; url?: string };
-    expect(retryBody.success).toBe(true);
-    expect(retryBody.url).toContain("media.viapost.net");
+    // Anti-vacuity: after restore the same grant delivers.
+    const ok = await SELF.fetch(url!);
+    expect(ok.status).toBe(200);
+    await ok.arrayBuffer();
   });
 });

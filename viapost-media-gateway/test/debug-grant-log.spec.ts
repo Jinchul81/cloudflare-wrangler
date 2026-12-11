@@ -204,6 +204,7 @@ function grantBody(uuid: string): string {
     methods: ["GET", "HEAD"],
     deliveryId: "delivery-slice34",
     generation: 1,
+    ownerUserId: "00000000-0000-4000-8000-000000000001",
     tenantId: "tenant-slice34",
     platformPolicyRevision: 1,
     tenantPolicyVersion: 1,

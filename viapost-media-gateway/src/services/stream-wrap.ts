@@ -151,6 +151,7 @@ export function wrapStream(
   // Null at runtime on the fixed path (C++ pipeTo there, no reader);
   // fallback path always has a real reader.
   const reader = (useFixedLength ? null : upstream.getReader()) as ReadableStreamDefaultReader<Uint8Array>;
+  let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
   const controller = {
     finalized: false,
     cancelCalled: false,
@@ -158,6 +159,7 @@ export function wrapStream(
     finalizeOnce(completion: StreamCompletion) {
       if (this.finalized) return;
       this.finalized = true;
+      if (deadlineTimer !== null) { clearTimeout(deadlineTimer); deadlineTimer = null; }
       try {
         streamSpan?.setAttribute("media.bytes_forwarded", this.bytesForwarded.toString());
         streamSpan?.setAttribute("media.completion", completion);
@@ -290,6 +292,14 @@ export function wrapStream(
     // enqueue/close/error (finalized already). Fire-and-forget: DO NOT await here.
     reader.cancel(reason as string).catch(() => undefined);
   };
+  // V2 deadline abort (fallback path): same local timer as the fixed-length
+  // path, zero DO RPCs while streaming; cleared in finalizeOnce above.
+  if (opts.maxStreamDurationMs !== undefined && Number.isFinite(opts.maxStreamDurationMs) && opts.maxStreamDurationMs >= 0) {
+    deadlineTimer = setTimeout(() => {
+      if (controller.finalized) return;
+      cancelUpstream(new Error("MAX_STREAM_DURATION_EXCEEDED"));
+    }, opts.maxStreamDurationMs);
+  }
   // Note: `cancelUpstream` must be returned so heartbeat fail-closed can
   // call `reader.cancel()` exactly once, which routes through the wrapper's
   // own cancel/error path. `onUpstreamCancel` is invoked by cancelUpstream.

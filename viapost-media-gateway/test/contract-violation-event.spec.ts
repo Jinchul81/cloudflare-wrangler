@@ -89,7 +89,7 @@ function grantBody(overrides: Record<string, unknown> = {}): string {
     fileSizeBytes: "104857600", contentType: "video/mp4", etag: null,
     expiresAt: new Date(Date.now() + 3600_000).toISOString(),
     accessMode: "PROVIDER_FETCH", methods: ["GET", "HEAD"], deliveryId: "delivery-contract-violation",
-    generation: 1, tenantId: TENANT, platformPolicyRevision: 1, tenantPolicyVersion: 1,
+    generation: 1, ownerUserId: "00000000-0000-4000-8000-000000000001", tenantId: TENANT, platformPolicyRevision: 1, tenantPolicyVersion: 1,
     effectivePolicy: { providerGrantTtlSeconds: 7200 }, ...overrides,
   });
 }
@@ -117,10 +117,10 @@ async function withReaderStub<T>(stub: () => Promise<Response>, run: () => Promi
 }
 
 describe("Slice 58 media.reader.contract_violation pins", () => {
-  it("dashboard-mode 206 wrong interval -> exactly one media.reader.contract_violation (502, CONTRACT_VIOLATION, DASHBOARD_PREVIEW), HTTP 502 READER_CONTRACT_VIOLATION unchanged", async () => {
+  it("dashboard-mode 206 wrong interval -> V2 pass-through 206, ZERO media.reader.contract_violation", async () => {
     await putOriginal();
     const url = await issueUrl("d58a8400-e29b-41d4-a716-446655440001", {
-      accessMode: "DASHBOARD_PREVIEW", authenticatedUserId: "user-contract-violation-dash",
+      accessMode: "DASHBOARD_PREVIEW", ownerUserId: "00000000-0000-4000-8000-000000000001", fileSizeBytes: "32",
     });
     const cap = captureAll();
     let res: Response;
@@ -140,27 +140,17 @@ describe("Slice 58 media.reader.contract_violation pins", () => {
     } finally {
       cap.stop();
     }
-    expect(res.status).toBe(502);
-    expect(JSON.parse(text) as { error: string }).toEqual({ success: false, error: "READER_CONTRACT_VIOLATION" });
-    const events = byEvent(cap.payloads, "media.reader.contract_violation");
-    expect(events).toHaveLength(1);
-    expect(events[0].outcome).toBe("CONTRACT_VIOLATION");
-    expect(events[0].status).toBe(502);
-    expect(events[0].accessMode).toBe("DASHBOARD_PREVIEW");
-    expect(events[0].tenantRef).toBe(TENANT);
-    expect(events[0].requestId).toBe(events[0].deliveryId);
-    expect(events[0].providerId).toBeUndefined();
-    expect(events[0].errorCode).toBeUndefined();
-    // Anti-vacuity + selectivity vs the sibling reader event.
+    expect(res.status).toBe(206);
+    expect(new TextEncoder().encode(text)).toEqual(ORIGINAL_BODY.subarray(10, 20));
+    expect(byEvent(cap.payloads, "media.reader.contract_violation")).toHaveLength(0);
+    // Anti-vacuity: stubbed Reader really served this response.
     expect(byEvent(cap.payloads, "media.reader.cache_result").some((p) => p.readerStatus === 206)).toBe(true);
-    expect(byEvent(cap.payloads, "media.reader.unavailable")).toHaveLength(0);
-    expectClean(events[0], [url]);
   });
 
-  it("provider-mode 200 partial-as-full -> exactly one media.reader.contract_violation (502, CONTRACT_VIOLATION, PROVIDER_FETCH) carrying providerId, HTTP 502 unchanged", async () => {
+  it("provider-mode 200 partial-as-full -> V2 pass-through 200, ZERO media.reader.contract_violation", async () => {
     await putOriginal();
     const url = await issueUrl("d58a8400-e29b-41d4-a716-446655440002", {
-      accessMode: "PROVIDER_FETCH", providerId: PROVIDER_ID, providerByteBudget: "104857600",
+      accessMode: "PROVIDER_FETCH", providerId: PROVIDER_ID, providerByteBudget: "104857600", fileSizeBytes: "32",
     });
     const cap = captureAll();
     let res: Response;
@@ -180,30 +170,16 @@ describe("Slice 58 media.reader.contract_violation pins", () => {
     } finally {
       cap.stop();
     }
-    expect(res.status).toBe(502);
-    expect(JSON.parse(text) as { error: string }).toEqual({ success: false, error: "READER_CONTRACT_VIOLATION" });
-    const events = byEvent(cap.payloads, "media.reader.contract_violation");
-    expect(events).toHaveLength(1);
-    expect(events[0].outcome).toBe("CONTRACT_VIOLATION");
-    expect(events[0].status).toBe(502);
-    expect(events[0].accessMode).toBe("PROVIDER_FETCH");
-    expect(events[0].tenantRef).toBe(TENANT);
-    // Slice 58 parity fix (Slice 44 pattern): provider-mode reader events
-    // must carry providerId. RED pre-fix: providerId was absent here while
-    // media.reader.unavailable (Slice 44(c)) carried it.
-    expect(events[0].providerId).toBe(PROVIDER_ID);
-    expect(events[0].requestId).toBe(events[0].deliveryId);
-    // Outcome-only parity with media.reader.unavailable — see header note.
-    expect(events[0].errorCode).toBeUndefined();
+    expect(res.status).toBe(200);
+    expect(new TextEncoder().encode(text)).toEqual(ORIGINAL_BODY.subarray(0, 10));
+    expect(byEvent(cap.payloads, "media.reader.contract_violation")).toHaveLength(0);
     expect(byEvent(cap.payloads, "media.reader.cache_result").some((p) => p.readerStatus === 200)).toBe(true);
-    expect(byEvent(cap.payloads, "media.reader.unavailable")).toHaveLength(0);
-    expectClean(events[0], [url]);
   });
 
   it("clean-path selectivity: compliant full 200 -> HTTP 200, ZERO media.reader.contract_violation", async () => {
     await putOriginal();
     const url = await issueUrl("d58a8400-e29b-41d4-a716-446655440003", {
-      accessMode: "PROVIDER_FETCH", providerId: PROVIDER_ID, providerByteBudget: "104857600",
+      accessMode: "PROVIDER_FETCH", providerId: PROVIDER_ID, providerByteBudget: "104857600", fileSizeBytes: "32",
     });
     const cap = captureAll();
     let res: Response;
