@@ -272,7 +272,29 @@ function parseOpaqueToken(name: SettingName, raw: string): string {
  * the lease/max cross-setting pair is checked after all individual
  * settings parse. Unrelated keys in the record are ignored.
  */
+const catalogCache = new WeakMap<object, { fingerprint: string; parsed: ParsedSettingsCatalog }>();
+
+function catalogFingerprint(env: Readonly<Record<string, string | undefined>>): string {
+  return SETTINGS_CATALOG.map((e) => {
+    const v = env[e.name];
+    return v === undefined ? "\u0000<unset>" : `\u0000${v.length}:${v}`;
+  }).join("");
+}
+
 export function parseSettingsCatalog(
+  env: Readonly<Record<string, string | undefined>>,
+): ParsedSettingsCatalog {
+  const cacheable = (typeof env === "object" && env !== null) || typeof env === "function";
+  if (!cacheable) return parseSettingsCatalogUncached(env);
+  const fingerprint = catalogFingerprint(env);
+  const hit = catalogCache.get(env as object);
+  if (hit && hit.fingerprint === fingerprint) return { ...hit.parsed };
+  const parsed = parseSettingsCatalogUncached(env);
+  catalogCache.set(env as object, { fingerprint, parsed });
+  return { ...parsed };
+}
+
+function parseSettingsCatalogUncached(
   env: Readonly<Record<string, string | undefined>>,
 ): ParsedSettingsCatalog {
   const positiveInt = (name: SettingName): number =>

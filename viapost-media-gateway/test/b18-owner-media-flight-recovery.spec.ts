@@ -116,6 +116,11 @@ describe("B18 F-01 flight crash recovery", () => {
     // the flight row was committed, then the isolate died before the
     // completion transaction could clear it.
     await runInDurableObject(rawOwner(name) as never, async (instance, state) => {
+      // Task 2: ensureSchema no longer creates owner_media_flight; create it
+      // here to simulate a pre-existing (legacy) database row.
+      state.storage.sql.exec(
+        "CREATE TABLE IF NOT EXISTS owner_media_flight (id INTEGER PRIMARY KEY CHECK (id = 1), date TEXT NOT NULL, revision INTEGER NOT NULL)",
+      );
       state.storage.sql.exec(
         "INSERT OR REPLACE INTO owner_media_flight (id, date, revision) VALUES (1, ?, 1)",
         DATE,

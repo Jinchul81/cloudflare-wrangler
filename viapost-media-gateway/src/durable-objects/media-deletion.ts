@@ -73,6 +73,7 @@ interface RegistrationRow {
 }
 
 export class MediaDeletionDO extends DurableObject<never> {
+  private schemaReady = false;
   constructor(ctx: DurableObjectState<never>, env: never) {
     super(ctx, env);
     // GrantGroupDO-style schema creation (no recovery needed: the facade
@@ -102,7 +103,12 @@ export class MediaDeletionDO extends DurableObject<never> {
         );
         CREATE INDEX IF NOT EXISTS idx_registrations_routing
           ON grant_registrations (delivery_version, shard_id, group_id);
+        CREATE TABLE IF NOT EXISTS media_deletion_owners (
+          owner_user_id TEXT PRIMARY KEY,
+          registered_at_ms INTEGER NOT NULL
+        );
       `);
+      this.schemaReady = true;
     });
   }
 
@@ -121,6 +127,36 @@ export class MediaDeletionDO extends DurableObject<never> {
       .exec("SELECT * FROM deletion_fence WHERE id = 1")
       .toArray() as unknown as FenceRow[];
     return rows[0] ?? null;
+  }
+
+  private ensureOwnersSchema(): void {
+    if (this.schemaReady) return;
+    try {
+      this.ctx.storage.sql.exec(
+        "CREATE TABLE IF NOT EXISTS media_deletion_owners (owner_user_id TEXT PRIMARY KEY, registered_at_ms INTEGER NOT NULL)",
+      );
+      this.schemaReady = true;
+    } catch (err) { this.schemaReady = false; throw err; }
+  }
+
+  async registerOwner(ownerUserId: string, nowMs?: number): Promise<void> {
+    return this.ctx.storage.transactionSync(() => {
+      this.ensureOwnersSchema();
+      this.ctx.storage.sql.exec(
+        "INSERT OR IGNORE INTO media_deletion_owners (owner_user_id, registered_at_ms) VALUES (?, ?)",
+        ownerUserId, nowMs ?? Date.now(),
+      );
+    });
+  }
+
+  async listOwners(): Promise<string[]> {
+    return this.ctx.storage.transactionSync(() => {
+      this.ensureOwnersSchema();
+      const rows = this.ctx.storage.sql
+        .exec("SELECT owner_user_id FROM media_deletion_owners ORDER BY registered_at_ms ASC, rowid ASC")
+        .toArray() as { owner_user_id: string }[];
+      return rows.map((r) => r.owner_user_id);
+    });
   }
 
   /**

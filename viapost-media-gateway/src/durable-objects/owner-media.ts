@@ -87,6 +87,30 @@ export interface AdmitArgs {
   deletionFenced?: boolean;
 }
 
+export interface OwnerGrantRecord {
+  grantId: string; idempotencyKey: string; requestFingerprint: string; tenantId: string;
+  mediaId: string; objectKey: string; accessType: string; contentType: string; sizeBytes: number;
+  status: string; signedUrl: string; expiresAtMs: number; createdAtMs: number; updatedAtMs: number;
+  renewedCount: number; revokedReason: string | null;
+}
+export interface EnsureGrantInput {
+  grantId: string; idempotencyKey: string; requestFingerprint: string; tenantId: string; mediaId: string;
+  objectKey: string; accessType: string; contentType: string; sizeBytes: number; signedUrl: string;
+  ttlMs?: number; expiresAtMs?: number; nowMs?: number; renewBeforeMs?: number;
+}
+export type EnsureGrantResult =
+  | { status: "CREATED" | "EXISTS" | "RENEWED"; grant: OwnerGrantRecord }
+  | { status: "REJECTED"; reason: "IDEMPOTENCY_CONFLICT" | "MEDIA_DELETED" };
+export interface AdmitGrantArgs {
+  grantId: string; streamId: string; expectedBytes?: number; utcDate?: string;
+  dailyLimitBytes?: number | null; mediaId?: string; accessType?: string;
+  maxDashboardStreamsPerUser?: number; maxDashboardStreamsPerMedia?: number;
+  nowMs?: number; leaseTtlMs?: number; maxStreamDurationMs?: number; forceRollback?: boolean;
+}
+export type AdmitGrantResult =
+  | { status: "ADMITTED"; reservationId: string; usageRevision: number }
+  | { status: "REJECTED"; reason: "ALREADY_SETTLED" | "MEDIA_DELETED" | "GRANT_NOT_FOUND" | "GRANT_NOT_ACTIVE" | "METADATA_MISMATCH" | "CONCURRENCY_LIMIT" | "QUOTA_EXCEEDED" };
+
 // P0-10 lease/duration constants. Canonical values are P0-03 inputs
 // (STREAM_LEASE_TTL_SECONDS / MAX_STREAM_DURATION_SECONDS). Since
 // Slice 19 the Gateway HTTP path MUST supply catalog values via
@@ -182,6 +206,8 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
    *  isolate — unlike the former persistent `owner_media_flight` SQLite
    *  row, which wedged every later sync after a mid-flight crash. */
   private activeFlight: { date: string; revision: number } | null = null;
+  /** Task 2: DDL/PRAGMA run once per isolate; reset only on error before completion. */
+  private schemaReady = false;
 
   constructor(ctx: DurableObjectState<OwnerMediaEnv>, env: OwnerMediaEnv) {
     super(ctx, env);
@@ -339,21 +365,21 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
       this.ensureSchema();
       // Controlled clock (P0-10-T04): accepted for timeline tests;
       // settlement itself does not depend on it (measured bytes only).
-      void nowMs;
+      const settledAtMs = nowMs ?? Date.now();
       if (this.isSettled(streamId)) return { status: "ALREADY_SETTLED" } as const;
       const row = this.activeRow(streamId);
       if (!row) return { status: "ALREADY_SETTLED" } as const;
       this.rawExec("DELETE FROM owner_media_active WHERE stream_id = ?", streamId);
       const day = this.dayRow();
       if (!day) {
-        this.markSettled(streamId);
+        this.markSettled(streamId, settledAtMs);
         return { status: "SETTLED", deliveredBytes: 0 } as const;
       }
       day.reservedBytes -= row.expectedBytes;
       day.deliveredBytes += enqueuedBytes;
       day.revision += 1;
       this.persistDay(day);
-      this.markSettled(streamId);
+      this.markSettled(streamId, settledAtMs);
       return { status: "SETTLED", deliveredBytes: enqueuedBytes } as const;
     });
     // B10: a settlement advances usage_revision -> pending submission.
@@ -378,19 +404,20 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
       const row = this.activeRow(streamId);
       if (!row) return { status: "ALREADY_SETTLED" } as const;
       const now = nowMs ?? Date.now();
+      const settledAtMs = now;
       if (now < row.leaseDeadlineMs) return { status: "TOO_EARLY" } as const;
       const reservation = row.expectedBytes;
       this.rawExec("DELETE FROM owner_media_active WHERE stream_id = ?", streamId);
       const day = this.dayRow();
       if (!day) {
-        this.markSettled(streamId);
+        this.markSettled(streamId, settledAtMs);
         return { status: "UNCERTAIN", uncertainBytes: reservation } as const;
       }
       day.reservedBytes -= reservation;
       day.uncertainBytes += reservation;
       day.revision += 1;
       this.persistDay(day);
-      this.markSettled(streamId);
+      this.markSettled(streamId, settledAtMs);
       return { status: "UNCERTAIN", uncertainBytes: reservation } as const;
     });
     if (result.status === "UNCERTAIN") await this.seedAlarm();
@@ -612,6 +639,12 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
    */
   async alarm(): Promise<void> {
     try {
+      this.ctx.storage.transactionSync(() => {
+        this.ensureSchema();
+        this.rawExec("DELETE FROM owner_media_settled WHERE settled_at_ms IS NOT NULL AND settled_at_ms < ?", Date.now() - 86_400_000);
+      });
+    } catch { /* best-effort prune; rescheduling below re-arms */ }
+    try {
       await this.recoverExpiredLeases();
     } catch {
       // Lease work is best-effort per firing; rescheduling below re-arms.
@@ -733,6 +766,16 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
           candidates.push(now + this.syncRetryDelayMs());
         }
       }
+      // Future-only settled-prune candidate (Task 2): oldest settled marker
+      // +24h, only when strictly future — never arms a past instant.
+      const settled = this.ctx.storage.sql.exec(
+        "SELECT MIN(settled_at_ms) AS due FROM owner_media_settled WHERE settled_at_ms IS NOT NULL",
+      ).toArray() as { due: number | null }[];
+      const settledDue = settled[0]?.due;
+      if (settledDue !== null && settledDue !== undefined) {
+        const pruneDue = settledDue + 86_400_000;
+        if (pruneDue > now) candidates.push(pruneDue);
+      }
       return candidates.length > 0 ? Math.min(...candidates) : null;
     });
   }
@@ -765,6 +808,193 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
     });
   }
 
+  // ---- Task 2 V2 grants/fences (atomic RPCs) ----
+
+  async ensureGrant(input: EnsureGrantInput): Promise<EnsureGrantResult> {
+    return this.ctx.storage.transactionSync((): EnsureGrantResult => {
+      this.ensureSchema();
+      const now = input.nowMs ?? Date.now();
+      if (this.fenceLocked(input.mediaId)) return { status: "REJECTED", reason: "MEDIA_DELETED" } as const;
+      const byKey = this.grantByIdempotencyKeyLocked(input.idempotencyKey);
+      const byId = this.grantRowLocked(input.grantId);
+      const existing = byKey ?? byId;
+      const expiresAtMs = input.expiresAtMs ?? now + (input.ttlMs ?? 0);
+      if (existing) {
+        if (existing.requestFingerprint !== input.requestFingerprint || (byKey && byId && byId.grantId !== existing.grantId && existing.idempotencyKey !== input.idempotencyKey)) {
+          return { status: "REJECTED", reason: "IDEMPOTENCY_CONFLICT" } as const;
+        }
+        if (input.idempotencyKey && existing.idempotencyKey && existing.idempotencyKey !== input.idempotencyKey) {
+          return { status: "REJECTED", reason: "IDEMPOTENCY_CONFLICT" } as const;
+        }
+        if (existing.status === "REVOKED") return { status: "EXISTS", grant: existing } as const;
+        const renewBefore = input.renewBeforeMs ?? 0;
+        const nearExpiry = existing.expiresAtMs - now <= renewBefore;
+        const expired = existing.expiresAtMs <= now;
+        if ((existing.status === "ACTIVE" && nearExpiry) || expired) {
+          const renewed: OwnerGrantRecord = {
+            ...existing, status: "ACTIVE",
+            signedUrl: input.signedUrl ?? existing.signedUrl,
+            expiresAtMs, updatedAtMs: now, renewedCount: existing.renewedCount + 1, revokedReason: null,
+          };
+          this.persistGrantLocked(renewed);
+          return { status: "RENEWED", grant: renewed } as const;
+        }
+        return { status: "EXISTS", grant: existing } as const;
+      }
+      const grant: OwnerGrantRecord = {
+        grantId: input.grantId, idempotencyKey: input.idempotencyKey, requestFingerprint: input.requestFingerprint,
+        tenantId: input.tenantId, mediaId: input.mediaId, objectKey: input.objectKey, accessType: input.accessType,
+        contentType: input.contentType, sizeBytes: input.sizeBytes, status: "ACTIVE", signedUrl: input.signedUrl,
+        expiresAtMs, createdAtMs: now, updatedAtMs: now, renewedCount: 0, revokedReason: null,
+      };
+      this.persistGrantLocked(grant);
+      return { status: "CREATED", grant } as const;
+    });
+  }
+
+  async getGrant(grantId: string, nowMs?: number): Promise<{ grant: OwnerGrantRecord | null; fenced: boolean }> {
+    return this.ctx.storage.transactionSync(() => {
+      this.ensureSchema(); void nowMs;
+      const grant = this.grantRowLocked(grantId);
+      return { grant, fenced: grant ? this.fenceLocked(grant.mediaId) !== null : false };
+    });
+  }
+
+  async admitGrant(args: AdmitGrantArgs): Promise<AdmitGrantResult> {
+    const result = this.ctx.storage.transactionSync((): AdmitGrantResult => {
+      this.ensureSchema();
+      const now = args.nowMs ?? Date.now();
+      if (this.isSettled(args.streamId)) return { status: "REJECTED", reason: "ALREADY_SETTLED" } as const;
+      if (this.activeRow(args.streamId)) {
+        return { status: "ADMITTED", reservationId: args.streamId, usageRevision: this.dayRow()?.revision ?? 0 } as const;
+      }
+      const grant = this.grantRowLocked(args.grantId);
+      const mediaId = grant?.mediaId ?? args.mediaId;
+      if (mediaId && (this.fenceLocked(mediaId) || (args.mediaId && this.fenceLocked(args.mediaId)))) {
+        return { status: "REJECTED", reason: "MEDIA_DELETED" } as const;
+      }
+      if (!grant) return { status: "REJECTED", reason: "GRANT_NOT_FOUND" } as const;
+      if (grant.status !== "ACTIVE" || grant.expiresAtMs <= now) return { status: "REJECTED", reason: "GRANT_NOT_ACTIVE" } as const;
+      const expectedBytes = args.expectedBytes ?? grant.sizeBytes;
+      if (!Number.isFinite(expectedBytes) || expectedBytes < 0 || expectedBytes > grant.sizeBytes) return { status: "REJECTED", reason: "METADATA_MISMATCH" } as const;
+      const utcDate = args.utcDate ?? new Date(now).toISOString().slice(0, 10);
+      const day = this.usageFor(utcDate);
+      if (args.forceRollback) throw new Error("STORE_FAILURE");
+      const accessType = grant.accessType;
+      if (accessType === "DASHBOARD_PREVIEW") {
+        if (this.dashboardActiveCount() >= (args.maxDashboardStreamsPerUser ?? Number.MAX_SAFE_INTEGER)) {
+          return { status: "REJECTED", reason: "CONCURRENCY_LIMIT" } as const;
+        }
+        if (this.dashboardActiveCountForMedia(grant.mediaId) >= (args.maxDashboardStreamsPerMedia ?? Number.MAX_SAFE_INTEGER)) {
+          return { status: "REJECTED", reason: "CONCURRENCY_LIMIT" } as const;
+        }
+      }
+      if (args.dailyLimitBytes !== null && args.dailyLimitBytes !== undefined) {
+        const occupied = day.deliveredBytes + day.reservedBytes + day.uncertainBytes;
+        if (occupied + expectedBytes > args.dailyLimitBytes) return { status: "REJECTED", reason: "QUOTA_EXCEEDED" } as const;
+      }
+      day.reservedBytes += expectedBytes; day.revision += 1; this.persistDay(day);
+      this.ctx.storage.sql.exec(
+        "INSERT INTO owner_media_active (stream_id, media_id, access_type, expected_bytes, lease_deadline_ms, max_deadline_ms) VALUES (?, ?, ?, ?, ?, ?)",
+        args.streamId, grant.mediaId, accessType, expectedBytes,
+        now + (args.leaseTtlMs ?? STREAM_LEASE_TTL_MS), now + (args.maxStreamDurationMs ?? MAX_STREAM_DURATION_MS),
+      );
+      return { status: "ADMITTED", reservationId: args.streamId, usageRevision: day.revision } as const;
+    });
+    if (result.status === "ADMITTED") await this.seedAlarm();
+    return result;
+  }
+
+  async installDeletionFence(input: { mediaId: string; deletionId: string; fenceGeneration: number; nowMs?: number }): Promise<{ fenced: true; mediaId: string; deletionId: string; fenceGeneration: number; revoked: number }> {
+    return this.ctx.storage.transactionSync(() => {
+      this.ensureSchema();
+      const now = input.nowMs ?? Date.now();
+      this.rawExec(
+        "INSERT INTO owner_media_fences (media_id, deletion_id, fence_generation, fenced_at_ms) VALUES (?, ?, ?, ?) ON CONFLICT(media_id) DO UPDATE SET deletion_id = excluded.deletion_id, fence_generation = excluded.fence_generation, fenced_at_ms = excluded.fenced_at_ms",
+        input.mediaId, input.deletionId, input.fenceGeneration, now,
+      );
+      const revoked = this.revokeMediaGrantsLocked(input.mediaId, "MEDIA_DELETED", now);
+      return { fenced: true as const, mediaId: input.mediaId, deletionId: input.deletionId, fenceGeneration: input.fenceGeneration, revoked };
+    });
+  }
+
+  async drainStatusForMedia(input: { mediaId: string; deletionId: string; nowMs?: number }): Promise<{ fenced: boolean; activeStreams: number; drainComplete: boolean }> {
+    const result = this.ctx.storage.transactionSync(() => {
+      this.ensureSchema();
+      const now = input.nowMs ?? Date.now();
+      const recovered = this.recoverExpiredLeasesLocked(now, input.mediaId);
+      const fence = this.fenceLocked(input.mediaId);
+      const fenced = fence !== null && fence.deletionId === input.deletionId;
+      const activeStreams = this.activeCountForMedia(input.mediaId);
+      return { recovered, result: { fenced, activeStreams, drainComplete: fenced && activeStreams === 0 } };
+    });
+    if (result.recovered > 0) await this.seedAlarm();
+    return result.result;
+  }
+
+  async revokeMediaGrants(mediaId: string, reason: string, nowMs?: number): Promise<{ revoked: number }> {
+    return this.ctx.storage.transactionSync(() => {
+      this.ensureSchema();
+      return { revoked: this.revokeMediaGrantsLocked(mediaId, reason, nowMs ?? Date.now()) };
+    });
+  }
+
+  private grantCols = "grant_id, idempotency_key, request_fingerprint, tenant_id, media_id, object_key, access_type, content_type, size_bytes, status, signed_url, expires_at_ms, created_at_ms, updated_at_ms, renewed_count, revoked_reason";
+
+  private mapGrant(r: Record<string, unknown>): OwnerGrantRecord {
+    return {
+      grantId: r.grant_id as string, idempotencyKey: r.idempotency_key as string, requestFingerprint: r.request_fingerprint as string,
+      tenantId: r.tenant_id as string, mediaId: r.media_id as string, objectKey: r.object_key as string,
+      accessType: r.access_type as string, contentType: r.content_type as string, sizeBytes: r.size_bytes as number,
+      status: r.status as string, signedUrl: r.signed_url as string, expiresAtMs: r.expires_at_ms as number,
+      createdAtMs: r.created_at_ms as number, updatedAtMs: r.updated_at_ms as number,
+      renewedCount: r.renewed_count as number, revokedReason: (r.revoked_reason as string | null) ?? null,
+    };
+  }
+  private grantRowLocked(grantId: string): OwnerGrantRecord | null {
+    const rows = this.ctx.storage.sql.exec(`SELECT ${this.grantCols} FROM owner_media_grants WHERE grant_id = ?`, grantId).toArray() as Record<string, unknown>[];
+    return rows[0] ? this.mapGrant(rows[0]) : null;
+  }
+  private grantByIdempotencyKeyLocked(key: string): OwnerGrantRecord | null {
+    const rows = this.ctx.storage.sql.exec(`SELECT ${this.grantCols} FROM owner_media_grants WHERE idempotency_key = ?`, key).toArray() as Record<string, unknown>[];
+    return rows[0] ? this.mapGrant(rows[0]) : null;
+  }
+  private persistGrantLocked(g: OwnerGrantRecord): void {
+    this.rawExec(
+      `INSERT INTO owner_media_grants (${this.grantCols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(grant_id) DO UPDATE SET signed_url=excluded.signed_url, status=excluded.status, expires_at_ms=excluded.expires_at_ms, updated_at_ms=excluded.updated_at_ms, renewed_count=excluded.renewed_count, revoked_reason=excluded.revoked_reason`,
+      g.grantId, g.idempotencyKey, g.requestFingerprint, g.tenantId, g.mediaId, g.objectKey, g.accessType, g.contentType,
+      g.sizeBytes, g.status, g.signedUrl, g.expiresAtMs, g.createdAtMs, g.updatedAtMs, g.renewedCount, g.revokedReason,
+    );
+  }
+  private fenceLocked(mediaId: string): { mediaId: string; deletionId: string; fenceGeneration: number; fencedAtMs: number } | null {
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT media_id, deletion_id, fence_generation, fenced_at_ms FROM owner_media_fences WHERE media_id = ?", mediaId,
+    ).toArray() as { media_id: string; deletion_id: string; fence_generation: number; fenced_at_ms: number }[];
+    const r = rows[0];
+    return r ? { mediaId: r.media_id, deletionId: r.deletion_id, fenceGeneration: r.fence_generation, fencedAtMs: r.fenced_at_ms } : null;
+  }
+  private revokeMediaGrantsLocked(mediaId: string, reason: string, now: number): number {
+    const before = this.countRows("SELECT COUNT(*) AS n FROM owner_media_grants WHERE media_id = ? AND status = 'ACTIVE'", mediaId);
+    this.rawExec("UPDATE owner_media_grants SET status='REVOKED', revoked_reason=?, updated_at_ms=? WHERE media_id=? AND status='ACTIVE'", reason, now, mediaId);
+    return before;
+  }
+  private recoverExpiredLeasesLocked(now: number, mediaId?: string): number {
+    const rows = this.ctx.storage.sql.exec(
+      mediaId
+        ? "SELECT stream_id, expected_bytes FROM owner_media_active WHERE lease_deadline_ms <= ? AND media_id = ?"
+        : "SELECT stream_id, expected_bytes FROM owner_media_active WHERE lease_deadline_ms <= ?",
+      ...(mediaId ? [now, mediaId] as never[] : [now] as never[]),
+    ).toArray() as { stream_id: string; expected_bytes: number }[];
+    for (const row of rows) {
+      this.rawExec("DELETE FROM owner_media_active WHERE stream_id = ?", row.stream_id);
+      const day = this.dayRow();
+      if (day) { day.reservedBytes -= row.expected_bytes; day.uncertainBytes += row.expected_bytes; day.revision += 1; this.persistDay(day); }
+      this.markSettled(row.stream_id, now);
+    }
+    return rows.length;
+  }
+
   // ---- SQLite helpers (all must run inside transactionSync, except the
   // constructor's ensureSchema which follows the TenantQuotaDO pattern). ----
 
@@ -773,6 +1003,17 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
   }
 
   private ensureSchema(): void {
+    if (this.schemaReady) return;
+    try {
+      this.ensureSchemaLocked();
+      this.schemaReady = true;
+    } catch (err) {
+      this.schemaReady = false;
+      throw err;
+    }
+  }
+
+  private ensureSchemaLocked(): void {
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS owner_media_active (
         stream_id TEXT PRIMARY KEY,
@@ -784,7 +1025,8 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
       );
       CREATE INDEX IF NOT EXISTS idx_owner_media_active_media ON owner_media_active (media_id);
       CREATE TABLE IF NOT EXISTS owner_media_settled (
-        stream_id TEXT PRIMARY KEY
+        stream_id TEXT PRIMARY KEY,
+        settled_at_ms INTEGER
       );
       CREATE TABLE IF NOT EXISTS owner_media_usage_day (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -799,6 +1041,8 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
         synced_revision INTEGER NOT NULL DEFAULT 0,
         pending_revision INTEGER
       );
+      -- Task 3 removes V1 grant_routes callers; kept in Task 2 so the
+      -- current index/grant-service RPCs stay green mid-slice.
       CREATE TABLE IF NOT EXISTS owner_media_grant_routes (
         grant_id TEXT PRIMARY KEY,
         delivery_version INTEGER NOT NULL,
@@ -807,13 +1051,30 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
         issuance_kid INTEGER NOT NULL,
         access_type INTEGER NOT NULL
       );
-      -- B18/F-01: legacy table, kept only so pre-existing databases open
-      -- unchanged. No longer read or written: stale rows left by a
-      -- mid-flight crash are ignored (the guard is in-memory).
-      CREATE TABLE IF NOT EXISTS owner_media_flight (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        date TEXT NOT NULL,
-        revision INTEGER NOT NULL
+      CREATE TABLE IF NOT EXISTS owner_media_grants (
+        grant_id TEXT PRIMARY KEY,
+        idempotency_key TEXT UNIQUE,
+        request_fingerprint TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        media_id TEXT NOT NULL,
+        object_key TEXT NOT NULL,
+        access_type TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        signed_url TEXT NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        renewed_count INTEGER NOT NULL DEFAULT 0,
+        revoked_reason TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_owner_media_grants_media ON owner_media_grants (media_id, status);
+      CREATE TABLE IF NOT EXISTS owner_media_fences (
+        media_id TEXT PRIMARY KEY,
+        deletion_id TEXT NOT NULL,
+        fence_generation INTEGER NOT NULL,
+        fenced_at_ms INTEGER NOT NULL
       );
     `);
     // B21 idempotent migration: pre-existing DO databases created
@@ -826,6 +1087,14 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
     if (!cols.some((c) => c.name === "access_type")) {
       this.ctx.storage.sql.exec(
         "ALTER TABLE owner_media_active ADD COLUMN access_type TEXT NOT NULL DEFAULT 'DASHBOARD_PREVIEW'",
+      );
+    }
+    const settledCols = this.ctx.storage.sql.exec(
+      "PRAGMA table_info(owner_media_settled)",
+    ).toArray() as { name: string }[];
+    if (!settledCols.some((c) => c.name === "settled_at_ms")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE owner_media_settled ADD COLUMN settled_at_ms INTEGER",
       );
     }
   }
@@ -878,8 +1147,11 @@ export class OwnerMediaDO extends DurableObject<OwnerMediaEnv> {
     return this.countRows("SELECT COUNT(*) AS n FROM owner_media_settled");
   }
 
-  private markSettled(streamId: string): void {
-    this.rawExec("INSERT OR IGNORE INTO owner_media_settled (stream_id) VALUES (?)", streamId);
+  private markSettled(streamId: string, settledAtMs: number = Date.now()): void {
+    this.rawExec(
+      "INSERT OR IGNORE INTO owner_media_settled (stream_id, settled_at_ms) VALUES (?, ?)",
+      streamId, settledAtMs,
+    );
   }
 
   private dayRow(): DayRow | null {
